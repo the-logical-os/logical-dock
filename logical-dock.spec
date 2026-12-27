@@ -1,7 +1,7 @@
 Name:           logical-dock
 Version:        2.2.2
 # ALWAYS change this index after rebuilding
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Standalone dock panel with folder stacks and search widget for Logical OS
 
 License:        GPL-3.0-or-later
@@ -25,6 +25,7 @@ BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  cmake(nlohmann_json)
 BuildRequires:  pkgconfig(wayland-protocols)
+BuildRequires:  stb_image-devel
 
 Requires:       glib2
 Requires:       python3
