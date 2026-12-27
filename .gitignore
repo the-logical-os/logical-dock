@@ -1,0 +1,4 @@
+build/
+*.o
+*.rpm
+logs.txt

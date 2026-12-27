@@ -1,0 +1,99 @@
+{
+  "id": "logical-dock",
+  "name": "Logical Dock",
+  "config": "dock",
+  "priority": 50,
+  "primaryPage": "interface",
+  "primarySection": "logical-dock.behavior",
+  "sections": [
+    {
+      "id": "logical-dock.behavior",
+      "page": "interface",
+      "title": "Dock Behavior",
+      "icon": "call_to_action",
+      "priority": 10,
+      "config": "dock",
+      "items": [
+        { "type": "toggle", "key": "enable", "label": "Enable dock", "default": true },
+        {
+          "type": "row",
+          "items": [
+            { "type": "toggle", "key": "hoverToReveal", "label": "Hover to reveal", "default": true },
+            { "type": "toggle", "key": "pinnedOnStartup", "label": "Pinned on startup", "default": false }
+          ]
+        },
+        { "type": "toggle", "key": "hideWhenFullscreen", "label": "Hide when fullscreen", "default": true },
+        {
+          "type": "row",
+          "items": [
+            { "type": "stepper", "key": "height", "label": "Dock height", "min": 42, "max": 96, "step": 2, "integer": true, "unit": "px", "default": 56 },
+            { "type": "stepper", "key": "hoverRegionHeight", "label": "Hover trigger height", "min": 1, "max": 24, "step": 1, "integer": true, "unit": "px", "default": 2 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "logical-dock.appearance",
+      "page": "interface",
+      "title": "Dock Appearance & Search",
+      "icon": "palette",
+      "priority": 15,
+      "config": "dock",
+      "items": [
+        {
+          "type": "row",
+          "items": [
+            { "type": "toggle", "key": "monochromeIcons", "label": "Tint app icons", "default": true },
+            { "type": "toggle", "key": "squircleTiles", "label": "Squircle icons", "default": true }
+          ]
+        },
+        {
+          "type": "choose",
+          "style": "chips",
+          "key": "searchStyle",
+          "label": "Search widget",
+          "default": "pill",
+          "options": [
+            { "label": "Hidden", "icon": "visibility_off", "value": "off" },
+            { "label": "Icon", "icon": "search", "value": "icon" },
+            { "label": "Pill", "icon": "saved_search", "value": "pill" },
+            { "label": "Search bar", "icon": "edit_note", "value": "input" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "logical-dock.pinned",
+      "page": "interface",
+      "title": "Dock Pinned Items & Folders",
+      "icon": "push_pin",
+      "priority": 20,
+      "config": "dock",
+      "items": [
+        {
+          "type": "list",
+          "key": "pinnedApps",
+          "label": "Pinned apps & folders",
+          "placeholder": "Desktop entry id or folder:...",
+          "protectedValues": ["apps"],
+          "default": ["apps", "org.kde.dolphin", "kitty"]
+        },
+        {
+          "type": "row",
+          "items": [
+            { "type": "toggle", "key": "folderSortByDate", "label": "Sort folders by date", "default": true },
+            { "type": "toggle", "key": "folderGridMode", "label": "Grid view for folders", "default": true }
+          ]
+        },
+        { "type": "toggle", "key": "folderShowHidden", "label": "Show hidden files in folders", "default": false },
+        {
+          "type": "list",
+          "key": "ignoredAppRegexes",
+          "label": "Ignored app regexes",
+          "placeholder": "Regex pattern...",
+          "default": []
+        }
+      ]
+    }
+  ]
+}
