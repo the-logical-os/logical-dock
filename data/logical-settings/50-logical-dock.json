@@ -14,20 +14,65 @@
       "priority": 10,
       "config": "dock",
       "items": [
-        { "type": "toggle", "key": "enable", "label": "Enable dock", "default": true },
+        {
+          "type": "toggle",
+          "key": "enable",
+          "label": "Enable dock",
+          "default": true
+        },
         {
           "type": "row",
           "items": [
-            { "type": "toggle", "key": "hoverToReveal", "label": "Hover to reveal", "default": true },
-            { "type": "toggle", "key": "pinnedOnStartup", "label": "Pinned on startup", "default": false }
+            {
+              "type": "toggle",
+              "key": "hoverToReveal",
+              "label": "Hover to reveal",
+              "default": true,
+              "tooltip": "Hides the dock until you move the pointer to the screen edge.",
+              "enabledWhen": "enable"
+            },
+            {
+              "type": "toggle",
+              "key": "pinnedOnStartup",
+              "label": "Pinned on startup",
+              "default": false,
+              "tooltip": "Keeps the dock visible when you log in.",
+              "enabledWhen": "enable"
+            }
           ]
         },
-        { "type": "toggle", "key": "hideWhenFullscreen", "label": "Hide when fullscreen", "default": true },
+        {
+          "type": "toggle",
+          "key": "hideWhenFullscreen",
+          "label": "Hide when fullscreen",
+          "default": true,
+          "enabledWhen": "enable"
+        },
         {
           "type": "row",
           "items": [
-            { "type": "stepper", "key": "height", "label": "Dock height", "min": 42, "max": 96, "step": 2, "integer": true, "unit": "px", "default": 56 },
-            { "type": "stepper", "key": "hoverRegionHeight", "label": "Hover trigger height", "min": 1, "max": 24, "step": 1, "integer": true, "unit": "px", "default": 2 }
+            {
+              "type": "choose",
+              "style": "segmented",
+              "key": "height",
+              "label": "Dock size",
+              "default": 56,
+              "enabledWhen": "enable",
+              "options": [
+                {
+                  "label": "Compact",
+                  "value": 48
+                },
+                {
+                  "label": "Default",
+                  "value": 56
+                },
+                {
+                  "label": "Large",
+                  "value": 72
+                }
+              ]
+            }
           ]
         }
       ]
@@ -43,8 +88,20 @@
         {
           "type": "row",
           "items": [
-            { "type": "toggle", "key": "monochromeIcons", "label": "Tint app icons", "default": true },
-            { "type": "toggle", "key": "squircleTiles", "label": "Squircle icons", "default": true }
+            {
+              "type": "toggle",
+              "key": "monochromeIcons",
+              "label": "Tint app icons",
+              "default": true,
+              "tooltip": "Draws app icons in a single color to match the theme."
+            },
+            {
+              "type": "toggle",
+              "key": "squircleTiles",
+              "label": "Squircle icons",
+              "default": true,
+              "tooltip": "Uses rounded-square icon backgrounds instead of circles."
+            }
           ]
         },
         {
@@ -54,44 +111,27 @@
           "label": "Search widget",
           "default": "pill",
           "options": [
-            { "label": "Hidden", "icon": "visibility_off", "value": "off" },
-            { "label": "Icon", "icon": "search", "value": "icon" },
-            { "label": "Pill", "icon": "saved_search", "value": "pill" },
-            { "label": "Search bar", "icon": "edit_note", "value": "input" }
+            {
+              "label": "Hidden",
+              "icon": "visibility_off",
+              "value": "off"
+            },
+            {
+              "label": "Icon",
+              "icon": "search",
+              "value": "icon"
+            },
+            {
+              "label": "Pill",
+              "icon": "saved_search",
+              "value": "pill"
+            },
+            {
+              "label": "Search bar",
+              "icon": "edit_note",
+              "value": "input"
+            }
           ]
-        }
-      ]
-    },
-    {
-      "id": "logical-dock.pinned",
-      "page": "interface",
-      "title": "Dock Pinned Items & Folders",
-      "icon": "push_pin",
-      "priority": 20,
-      "config": "dock",
-      "items": [
-        {
-          "type": "list",
-          "key": "pinnedApps",
-          "label": "Pinned apps & folders",
-          "placeholder": "Desktop entry id or folder:...",
-          "protectedValues": ["apps"],
-          "default": ["apps", "org.kde.dolphin", "kitty"]
-        },
-        {
-          "type": "row",
-          "items": [
-            { "type": "toggle", "key": "folderSortByDate", "label": "Sort folders by date", "default": true },
-            { "type": "toggle", "key": "folderGridMode", "label": "Grid view for folders", "default": true }
-          ]
-        },
-        { "type": "toggle", "key": "folderShowHidden", "label": "Show hidden files in folders", "default": false },
-        {
-          "type": "list",
-          "key": "ignoredAppRegexes",
-          "label": "Ignored app regexes",
-          "placeholder": "Regex pattern...",
-          "default": []
         }
       ]
     }
