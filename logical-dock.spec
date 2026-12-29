@@ -1,7 +1,7 @@
 Name:           logical-dock
-Version:        2.2.2
+Version:        3.0.0
 # ALWAYS change this index after rebuilding
-Release:        3%{?dist}
+Release:        1%{?dist}
 Summary:        Standalone dock panel with folder stacks and search widget for Logical OS
 
 License:        GPL-3.0-or-later
@@ -15,18 +15,14 @@ BuildRequires:  gcc-c++
 BuildRequires:  ninja-build
 BuildRequires:  pkgconfig
 BuildRequires:  wayland-devel
-BuildRequires:  pkgconfig(cairo)
 BuildRequires:  pkgconfig(gio-2.0)
-BuildRequires:  pkgconfig(librsvg-2.0)
-BuildRequires:  pkgconfig(pangocairo)
+BuildRequires:  pkgconfig(logical-toolkit) >= 3.0
 BuildRequires:  pkgconfig(wayland-client)
-BuildRequires:  pkgconfig(wayland-cursor)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  cmake(nlohmann_json)
-BuildRequires:  pkgconfig(wayland-protocols)
-BuildRequires:  stb_image-devel
 
+Requires:       logical-toolkit%{?_isa} >= 3.0
 Requires:       glib2
 Requires:       python3
 Requires:       python3-dbus
@@ -47,11 +43,12 @@ Enhances:       hyprland
 %global _python_bytecompile_extra 0
 
 %description
-Standalone pure C++20 and Cairo bottom dock panel for Hyprland and Wayland
-compositors (no Qt dependencies). Features Material You 3 theming, multi-mode
-search widget, vertical resize, auto-hide, macOS-like pinned XDG folder stacks
-with grid/list popups, 2D drag-and-drop reordering and drag-off removal, context
-menus, live window previews, and D-Bus/title progress indicators.
+Standalone pure C++20 bottom dock panel built on logical-toolkit v3 for Hyprland
+and Wayland compositors (no Qt dependencies). Features Material You 3 theming,
+multi-mode search widget, vertical resize, auto-hide, macOS-like pinned XDG
+folder stacks with grid/list popups, 2D drag-and-drop reordering and drag-off
+removal, context menus, live window previews, and D-Bus/title progress
+indicators.
 
 %prep
 %autosetup
@@ -83,12 +80,4 @@ ln -s ../logical-dock.service %{buildroot}%{_userunitdir}/logical-shell-session.
 %{_userunitdir}/logical-shell-session.target.wants/logical-dock.service
 
 %changelog
-* Sun Dec 06 2026 fb24m <hello@fb24m.ru> - 2.0.0-4
-- Fix window preview popup disappearing when hovered over
-- Fix window capture memory leak, shrink dock surface to content width, eliminate unclipped cairo_push_group temp allocations, and trim glibc heap
-
-* Sun Dec 06 2026 fb24m <hello@fb24m.ru> - 2.0.0-3
-- Fix drag-and-drop reorder snap/jump animations, suppress hover popups during DnD, match Pango/Cairo font metrics with Qt
-
-* Sun Dec 06 2026 fb24m <hello@fb24m.ru> - 2.0.0-1
-- Rewrite logical-dock as standalone pure C++20/Cairo Wayland client without Qt
+* Tue Dec 29 2026 fb24m - 3.0.0-1

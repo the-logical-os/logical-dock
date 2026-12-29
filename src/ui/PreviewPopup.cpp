@@ -1,46 +1,63 @@
 #include "ui/PreviewPopup.hpp"
-#include "ui/CairoHelpers.hpp"
-#include "wayland/WlrLayerShellProtocol.hpp"
+
+#include <logical-core/Time.hpp>
 
 #include <algorithm>
 #include <cmath>
-#include <linux/input-event-codes.h>
 #include <malloc.h>
 
 namespace ldock::ui {
 
-PreviewPopup::PreviewPopup(WaylandApp &wl, ConfigManager &cfg, IconTheme &icons,
+PreviewPopup::PreviewPopup(ltk::wayland::AppLoop &wl,
+                           ltk::wayland::ForeignToplevelManager &toplevels,
+                           ConfigManager &cfg, IconTheme &icons,
                            DesktopEntries &desktop)
-    : wl_(wl), cfg_(cfg), icons_(icons), desktop_(desktop), surface_(wl) {
-  surface_.onRender = [this](cairo_t *cr, int w, int h) { render(cr, w, h); };
-  surface_.onPointerEnter = [this](double x, double y) {
+    : wl_(wl), toplevels_(toplevels), cfg_(cfg), icons_(icons),
+      desktop_(desktop), surface_(wl), host_(wl, surface_, cfg.theme()) {
+  host_.setBuild([this](ltk::UiContext &ui) { buildUi(ui); });
+  auto hostEnter = surface_.onPointerEnter;
+  surface_.onPointerEnter = [this, hostEnter = std::move(hostEnter)](double x,
+                                                                      double y) {
     pointerInside_ = true;
     if (show_ || visible_) {
       shouldShow_ = true;
       timerPending_ = false;
     }
-    handleMotion(x, y);
+    if (hostEnter)
+      hostEnter(x, y);
   };
-  surface_.onPointerLeave = [this]() {
+  host_.onBeforePointerMotion = [this](double, double) {
+    pointerInside_ = true;
+    if (show_ || visible_) {
+      shouldShow_ = true;
+      timerPending_ = false;
+    }
+    return false;
+  };
+  host_.onBeforePointerLeave = [this]() {
     pointerInside_ = false;
-    hoveredCard_ = -1;
-    hoveredClose_ = -1;
-    wl_.setCursor(CursorKind::Default);
-    scheduleHide(WaylandApp::nowMs());
-    surface_.requestFrame();
+    scheduleHide(lcore::steadyNowMs());
   };
-  surface_.onPointerMotion = [this](double x, double y, uint32_t) {
-    handleMotion(x, y);
+  host_.onBeforePointerButton = [this](const ltk::wayland::PointerButtonEvent &ev) {
+    if (!ev.pressed && ev.button == ltk::kMouseMiddle) {
+      for (const auto &c : lastCards_) {
+        ltk::Rect r{};
+        if (c.nodeId != 0 && host_.ui().findNodeRect(c.nodeId, r) &&
+            r.contains(ev.x, ev.y)) {
+          toplevels_.close(c.toplevelId);
+          return true;
+        }
+      }
+    }
+    return false;
   };
-  surface_.onPointerButton = [this](uint32_t btn, bool pressed, double x,
-                                    double y, uint32_t) {
-    handleButton(btn, pressed, x, y);
-  };
-  surface_.onDndEnter = [this](double x, double y,
-                               const std::vector<std::string> &) {
+
+  surface_.dnd.onEnter = [this](double x, double y,
+                                const std::vector<std::string> &) {
     handleDndEnter(x, y);
+    return std::string();
   };
-  surface_.onDndMotion = [this](double x, double y) { handleDndMotion(x, y); };
+  surface_.dnd.onMotion = [this](double x, double y) { handleDndMotion(x, y); };
 }
 
 PreviewPopup::~PreviewPopup() { closeSurface(); }
@@ -52,7 +69,30 @@ void PreviewPopup::pruneUnusedCaptures() {
     if (tl)
       keepIds.push_back(tl->id);
   }
-  wl_.pruneWindowCaptures(keepIds);
+  toplevels_.pruneCaptures(keepIds);
+  for (auto it = captureCache_.begin(); it != captureCache_.end();) {
+    if (std::find(keepIds.begin(), keepIds.end(), it->first) == keepIds.end())
+      it = captureCache_.erase(it);
+    else
+      ++it;
+  }
+}
+
+ltk::Image PreviewPopup::syncCaptureImage(uint64_t toplevelId) {
+  const auto *frame = toplevels_.getCapture(toplevelId);
+  if (!frame || frame->width <= 0 || frame->height <= 0 ||
+      frame->argb32Premul.empty()) {
+    return {};
+  }
+  if (auto it = captureCache_.find(toplevelId); it != captureCache_.end()) {
+    if (it->second.first == frame->generation)
+      return it->second.second;
+  }
+  ltk::Image img = ltk::Image::fromArgb32Premul(
+      reinterpret_cast<const uint8_t *>(frame->argb32Premul.data()),
+      frame->width, frame->height, frame->width * 4);
+  captureCache_[toplevelId] = {frame->generation, img};
+  return img;
 }
 
 void PreviewPopup::scheduleShow(wl_output *output, double anchorCenterX,
@@ -69,15 +109,16 @@ void PreviewPopup::scheduleShow(wl_output *output, double anchorCenterX,
   dockSurfaceHeight_ = dockActiveSurfaceHeight;
   entry_ = entry;
   shouldShow_ = true;
+  host_.setTheme(cfg_.theme());
 
-  if (!sameApp) {
+  if (!sameApp)
     pruneUnusedCaptures();
-  }
 
-  if (show_ && sameApp) {
+  if ((show_ || host_.isPopupClosing()) && sameApp) {
+    show_ = true;
     timerPending_ = false;
-    openSurface(nowMs);
-    surface_.requestFrame();
+    openSurface(nowMs, host_.isPopupClosing());
+    host_.requestRedraw();
     return;
   }
 
@@ -86,8 +127,8 @@ void PreviewPopup::scheduleShow(wl_output *output, double anchorCenterX,
   timerPending_ = true;
 
   if (show_) {
-    openSurface(nowMs);
-    surface_.requestFrame();
+    openSurface(nowMs, false);
+    host_.requestRedraw();
   }
 }
 
@@ -104,7 +145,7 @@ void PreviewPopup::hideImmediate() {
   show_ = false;
   timerPending_ = false;
   pointerInside_ = false;
-  openOpacity_.setImmediate(0.0);
+  host_.resetPopupAnimation();
   closeSurface();
 }
 
@@ -120,8 +161,8 @@ void PreviewPopup::updateAnchorAndEntry(double anchorCenterX,
   }
   pruneUnusedCaptures();
   if (show_) {
-    openSurface(WaylandApp::nowMs());
-    surface_.requestFrame();
+    openSurface(lcore::steadyNowMs(), false);
+    host_.requestRedraw();
   }
 }
 
@@ -133,124 +174,249 @@ void PreviewPopup::onToplevelTitleChanged(uint64_t toplevelId,
     if (tl && tl->id == toplevelId) {
       tl->title = newTitle;
       if (surface_.isCreated())
-        surface_.requestFrame();
+        host_.requestRedraw();
       break;
     }
   }
 }
 
-void PreviewPopup::computeLayout(std::vector<CardLayout> &outCards,
-                                 double &outBgW, double &outBgH) const {
-  outCards.clear();
-  const auto &theme = cfg_.theme();
-  double spacing = 6.0;
-  double x = theme.elevationMargin + kCardPad;
-  double topPad = theme.elevationMargin + kCardPad;
+void PreviewPopup::onCaptureReady(uint64_t toplevelId) {
+  if (!visible_ && !show_)
+    return;
+  for (const auto &tl : entry_.toplevels) {
+    if (tl && tl->id == toplevelId) {
+      openSurface(lcore::steadyNowMs(), false);
+      if (surface_.isCreated())
+        host_.requestRedraw();
+      break;
+    }
+  }
+}
 
-  struct RawCard {
-    double w;
-    double thumbW;
-    double thumbH;
-    uint64_t id;
-    std::string title;
-  };
-  std::vector<RawCard> raws;
-  raws.reserve(entry_.toplevels.size());
+void PreviewPopup::computeLayout(std::vector<CardInfo> &outCards,
+                                 double &outBgW, double &outBgH) {
+  outCards.clear();
+  constexpr double kSpacing = 6.0;
   double maxThumbH = 0.0;
+  double totalInnerW = 0.0;
 
   for (const auto &tl : entry_.toplevels) {
     if (!tl)
       continue;
-    cairo_surface_t *cap = wl_.getWindowCaptureSurface(tl->id);
+    ltk::Image cap = syncCaptureImage(tl->id);
     double srcW = 16.0, srcH = 10.0;
     if (cap) {
-      int cw = cairo_image_surface_get_width(cap);
-      int ch = cairo_image_surface_get_height(cap);
-      if (cw > 0 && ch > 0) {
-        srcW = cw;
-        srcH = ch;
-      }
+      srcW = std::max(1, cap.width());
+      srcH = std::max(1, cap.height());
     }
     double scale = std::min(kMaxPreviewW / srcW, kMaxPreviewH / srcH);
-    double tw = std::max(140.0, std::round(srcW * scale));
-    double th = std::max(80.0, std::round(srcH * scale));
-    tw = std::min(tw, kMaxPreviewW);
-    th = std::min(th, kMaxPreviewH);
+    double tw = std::clamp(std::round(srcW * scale), 140.0, kMaxPreviewW);
+    double th = std::clamp(std::round(srcH * scale), 80.0, kMaxPreviewH);
     maxThumbH = std::max(maxThumbH, th);
-    raws.push_back({tw, tw, th, tl->id, tl->title});
+
+    CardInfo ci;
+    ci.toplevelId = tl->id;
+    ci.title = tl->title;
+    ci.thumbW = tw;
+    ci.thumbH = th;
+    ci.capture = std::move(cap);
+    outCards.push_back(std::move(ci));
   }
 
-  if (raws.empty()) {
+  if (outCards.empty()) {
     outBgW = 100.0;
     outBgH = 80.0;
     return;
   }
 
-  outCards.reserve(raws.size());
-  double totalInnerW = 0.0;
-  for (size_t i = 0; i < raws.size(); ++i) {
-    const auto &r = raws[i];
-    CardLayout cl;
-    cl.toplevelId = r.id;
-    cl.title = r.title;
-    cl.cardRect = {x, topPad, r.w, kControlsH + maxThumbH};
-    cl.closeRect = {x + r.w - kControlsH, topPad, kControlsH, kControlsH};
-    double thumbOffY = topPad + kControlsH + (maxThumbH - r.thumbH) * 0.5;
-    cl.thumbRect = {x, thumbOffY, r.thumbW, r.thumbH};
-    outCards.push_back(std::move(cl));
-    x += r.w + (i + 1 < raws.size() ? spacing : 0.0);
-    totalInnerW += r.w + (i + 1 < raws.size() ? spacing : 0.0);
+  for (size_t i = 0; i < outCards.size(); ++i) {
+    totalInnerW += outCards[i].thumbW;
+    if (i + 1 < outCards.size())
+      totalInnerW += kSpacing;
   }
-
   outBgW = totalInnerW + kCardPad * 2.0;
   outBgH = kControlsH + maxThumbH + kCardPad * 2.0;
 }
 
-void PreviewPopup::openSurface(uint64_t nowMs) {
+void PreviewPopup::buildUi(ltk::UiContext &ui) {
+  if (!visible_ && !show_ && !host_.isPopupClosing())
+    return;
+
+  const auto &theme = ui.theme();
+  const double elev = DockMetrics::kElevationMargin;
+  double bgW = 0.0, bgH = 0.0;
+  computeLayout(lastCards_, bgW, bgH);
+
+  double maxThumbH = std::max(80.0, bgH - kControlsH - kCardPad * 2.0);
+  double drawBgW = std::max(40.0, animBgW_.value() > 1.0 ? animBgW_.value() : bgW);
+  double drawBgH = std::max(40.0, animBgH_.value() > 1.0 ? animBgH_.value() : bgH);
+
+  std::string fallbackIconName =
+      desktop_.guessIcon(entry_.appId, [this](const std::string &n) {
+        return icons_.iconExists(n);
+      });
+  ltk::Image fallbackIcon = icons_.getIcon(fallbackIconName, 48);
+
+  ui.box({.width = ltk::SizeSpec::Fill(),
+          .height = ltk::SizeSpec::Fill(),
+          .padding = ltk::Insets::all(elev),
+          .align = ltk::Align::Center,
+          .justify = ltk::Justify::End},
+         [&]() {
+           ui.row({.id = "preview_card",
+                   .width = ltk::SizeSpec::Fixed(drawBgW),
+                   .height = ltk::SizeSpec::Fixed(drawBgH),
+                   .padding = ltk::Insets::all(kCardPad),
+                   .gap = 6.0,
+                   .align = ltk::Align::Center,
+                   .justify = ltk::Justify::Center,
+                   .radius = ltk::CornerRadii::all(theme.radiusMd),
+                   .bg = theme.surfaceContainer,
+                   .border = {1.0, theme.layer0Border},
+                   .shadow = {7.0, 2.0, theme.shadowSoft},
+                   .opacity = 1.0,
+                   .clip = true},
+                  [&]() {
+                    for (auto &c : lastCards_) {
+                      auto scope = ui.idScope(c.toplevelId);
+                      bool &hov = ui.state<bool>("hov", false);
+                      Color cardBg = ui.animateColor(
+                          "bg",
+                          hov ? Color::transparentize(theme.onLayer0, 0.93)
+                              : Color::transparent());
+                      uint64_t tid = c.toplevelId;
+                      ltk::InteractOpts interact;
+                      interact.enabled = true;
+                      interact.cursor = ltk::Cursor::Pointer;
+                      interact.onHover = [&hov](bool h) { hov = h; };
+                      interact.onClick = [this, tid]() {
+                        toplevels_.activate(tid);
+                        hideImmediate();
+                      };
+
+                      auto cr = ui.column(
+                          {.id = "win_card",
+                           .width = ltk::SizeSpec::Fixed(c.thumbW),
+                           .height = ltk::SizeSpec::Fixed(kControlsH + maxThumbH),
+                           .radius = ltk::CornerRadii::all(theme.radiusSm),
+                           .bg = cardBg,
+                           .interact = std::move(interact)},
+                          [&]() {
+                            ui.row({.width = ltk::SizeSpec::Fill(),
+                                    .height = ltk::SizeSpec::Fixed(kControlsH),
+                                    .padding = ltk::Insets::trbl(0.0, 2.0, 0.0, 6.0),
+                                    .gap = 4.0,
+                                    .align = ltk::Align::Center},
+                                   [&]() {
+                                     ui.text(c.title,
+                                             {.sizePx = theme.fontSmall,
+                                              .weight = 450,
+                                              .family = theme.fontMain,
+                                              .color = theme.onSurface,
+                                              .ellipsize = true},
+                                             ltk::SizeSpec::Weight(1.0));
+                                     auto closeResp = ui.iconButton(
+                                         {.id = "close_btn",
+                                          .icon = "close",
+                                          .variant =
+                                              ltk::IconButtonVariant::Standard,
+                                          .size = 26.0,
+                                          .iconSize = theme.fontNormal});
+                                     if (closeResp.clicked)
+                                       toplevels_.close(tid);
+                                   });
+
+                            ui.box({.width = ltk::SizeSpec::Fill(),
+                                    .height = ltk::SizeSpec::Fixed(maxThumbH),
+                                    .align = ltk::Align::Center,
+                                    .justify = ltk::Justify::Center,
+                                    .radius =
+                                        ltk::CornerRadii::all(theme.radiusSm),
+                                    .bg = c.capture ? Color::transparent()
+                                                    : theme.layer1,
+                                    .clip = true},
+                                   [&]() {
+                                     if (c.capture) {
+                                       ui.image(
+                                           c.capture,
+                                           ltk::SizeSpec::Fixed(c.thumbW),
+                                           ltk::SizeSpec::Fixed(c.thumbH),
+                                           ltk::ImageFit::Contain,
+                                           ltk::CornerRadii::all(
+                                               theme.radiusSm));
+                                     } else if (fallbackIcon) {
+                                       ui.image(fallbackIcon, 48.0, 48.0,
+                                                ltk::ImageFit::Contain);
+                                     }
+                                   });
+                          });
+                      c.nodeId = cr.id;
+                    }
+                  });
+         });
+}
+
+void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
   if (entry_.toplevels.empty())
     return;
-  std::vector<CardLayout> cards;
   double bgW = 0.0, bgH = 0.0;
-  computeLayout(cards, bgW, bgH);
+  computeLayout(lastCards_, bgW, bgH);
 
-  const auto &theme = cfg_.theme();
-  int surfW = static_cast<int>(std::ceil(bgW + theme.elevationMargin * 2.0));
-  int surfH = static_cast<int>(std::ceil(bgH + theme.elevationMargin * 2.0));
+  const double elev = DockMetrics::kElevationMargin;
+  int surfW = static_cast<int>(std::ceil(bgW + elev * 2.0));
+  int surfH = static_cast<int>(std::ceil(bgH + elev * 2.0));
 
-  OutputInfo *outInfo = wl_.findOutputByWl(output_);
+  auto *outInfo = wl_.findOutputByWl(output_);
   int scrW = outInfo ? outInfo->width : 1920;
   int leftMargin = static_cast<int>(std::round(anchorCenterX_ - surfW * 0.5));
   leftMargin = std::clamp(leftMargin, 4, std::max(4, scrW - surfW - 4));
-  int bottomMargin = static_cast<int>(
-      std::round(dockSurfaceHeight_ + 8.0 - theme.elevationMargin));
+  lastLeftMargin_ = leftMargin;
+  int bottomMargin =
+      static_cast<int>(std::round(dockSurfaceHeight_ + 8.0 - elev));
 
   bool wasCreated = surface_.isCreated();
   if (!wasCreated) {
-    uint32_t anchor =
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
-    surface_.create(output_, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, anchor, surfW,
-                    surfH, "logical-dock:preview", 0);
-    surface_.setExclusiveZone(-1);
+    ltk::wayland::LayerSurfaceConfig lcfg;
+    lcfg.output = output_;
+    lcfg.layer = ltk::wayland::Layer::Overlay;
+    lcfg.anchor =
+        ltk::wayland::Anchor::Bottom | ltk::wayland::Anchor::Left;
+    lcfg.width = surfW;
+    lcfg.height = surfH;
+    lcfg.ns = "logical-dock:preview";
+    lcfg.keyboard = ltk::wayland::KeyboardInteractivity::None;
+    lcfg.exclusiveZone = -1;
+    lcfg.marginBottom = bottomMargin;
+    lcfg.marginLeft = leftMargin;
+    surface_.create(lcfg);
     animBgW_.setImmediate(bgW);
     animBgH_.setImmediate(bgH);
-  } else if (surface_.width() != surfW || surface_.height() != surfH) {
-    surface_.setSize(surfW, surfH);
+  } else {
+    if (surface_.width() != surfW || surface_.height() != surfH)
+      surface_.setSize(surfW, surfH);
+    surface_.setMargins(0, 0, bottomMargin, leftMargin);
+    animBgW_.animateTo(bgW, SpringSpec::PixelFast(), nowMs);
+    animBgH_.animateTo(bgH, SpringSpec::PixelFast(), nowMs);
   }
-  surface_.setMargins(0, 0, bottomMargin, leftMargin);
   surface_.setInputRect(0, 0, surfW, surfH);
-  surface_.commitState();
+  surface_.commit();
 
-  animBgW_.animateTo(bgW, 200.0, EasingType::ExpressiveEffects, nowMs);
-  animBgH_.animateTo(bgH, 200.0, EasingType::ExpressiveEffects, nowMs);
+  if (triggerPivot || host_.isPopupClosing()) {
+    double pivotX =
+        std::clamp(anchorCenterX_ - lastLeftMargin_, elev + 12.0,
+                   std::max(elev + 12.0, surfW - elev - 12.0));
+    host_.openFromPivot({pivotX, surfH - elev});
+  }
   visible_ = true;
 }
 
 void PreviewPopup::closeSurface() {
   bool wasCreated = surface_.isCreated();
-  if (wasCreated) {
+  if (wasCreated)
     surface_.destroy();
-  }
-  wl_.releaseAllWindowCaptures();
+  captureCache_.clear();
+  lastCards_.clear();
+  toplevels_.releaseAllCaptures();
   if (wasCreated)
     malloc_trim(0);
   visible_ = false;
@@ -268,205 +434,58 @@ void PreviewPopup::tick(uint64_t nowMs) {
     bool nextShow = shouldShow_ && !entry_.toplevels.empty();
     if (nextShow != show_) {
       show_ = nextShow;
-      openOpacity_.animateTo(show_ ? 1.0 : 0.0, 200.0,
-                             EasingType::ExpressiveEffects, nowMs);
       if (show_) {
-        openSurface(nowMs);
-        for (const auto &tl : entry_.toplevels) {
-          if (tl)
-            wl_.requestWindowCapture(tl->id, nowMs);
+        openSurface(nowMs, true);
+        if (toplevels_.canCapture()) {
+          for (const auto &tl : entry_.toplevels) {
+            if (tl)
+              toplevels_.requestCapture(tl->id, nowMs);
+          }
+        }
+        if (onVisibilityChanged)
+          onVisibilityChanged();
+      } else {
+        if (surface_.clearInputRegion())
+          surface_.commit();
+        if (!surface_.isConfigured() || ltk::snapAnimations()) {
+          closeSurface();
+        } else {
+          if (onVisibilityChanged)
+            onVisibilityChanged();
+          host_.closeToPivot([this]() { closeSurface(); });
         }
       }
-      if (onVisibilityChanged)
-        onVisibilityChanged();
     }
   }
 
   if (!visible_ && !show_)
     return;
 
-  bool animating = openOpacity_.update(nowMs);
-  animating |= animBgW_.update(nowMs);
+  bool animating = animBgW_.update(nowMs);
   animating |= animBgH_.update(nowMs);
 
-  if (show_) {
+  if (show_ && toplevels_.canCapture()) {
     for (const auto &tl : entry_.toplevels) {
       if (tl)
-        wl_.requestWindowCapture(tl->id, nowMs);
+        toplevels_.requestCapture(tl->id, nowMs);
     }
   }
 
-  if (!show_ && openOpacity_.value() <= 0.005) {
-    closeSurface();
-    return;
-  }
-
-  if (animating && surface_.isCreated()) {
-    surface_.requestFrame();
-  }
+  if (animating && surface_.isCreated())
+    host_.requestRedraw();
 }
 
 uint64_t PreviewPopup::nextWakeupMs(uint64_t nowMs) const {
   uint64_t waitMs = UINT64_MAX;
-  if ((visible_ || show_) &&
-      (openOpacity_.running() || animBgW_.running() || animBgH_.running())) {
+  if ((visible_ || show_) && (animBgW_.running() || animBgH_.running()) &&
+      surface_.isConfigured() && !surface_.isFramePending()) {
     return 16;
   }
-  if (timerPending_) {
+  if (timerPending_)
     waitMs = std::min(waitMs, timerDueMs_ <= nowMs ? 0 : (timerDueMs_ - nowMs));
-  }
-  if (show_) {
+  if (show_ && surface_.isConfigured() && toplevels_.canCapture())
     waitMs = std::min<uint64_t>(waitMs, 125);
-  }
   return waitMs;
-}
-
-void PreviewPopup::render(cairo_t *cr, int w, int h) {
-  double op = openOpacity_.value();
-  if (op <= 0.005)
-    return;
-
-  const auto &theme = cfg_.theme();
-  std::vector<CardLayout> cards;
-  double bgW = 0.0, bgH = 0.0;
-  computeLayout(cards, bgW, bgH);
-
-  double drawBgW =
-      std::max(40.0, animBgW_.value() > 1.0 ? animBgW_.value() : bgW);
-  double drawBgH =
-      std::max(40.0, animBgH_.value() > 1.0 ? animBgH_.value() : bgH);
-  double bgX = (w - drawBgW) * 0.5;
-  double bgY = h - theme.elevationMargin - drawBgH;
-
-  bool useGroup = (op < 0.999);
-  if (useGroup)
-    cairo_push_group(cr);
-
-  ldock::ui::drawSoftShadow(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal,
-                 theme.colors.colShadow, 7.0, 2.0);
-  ldock::ui::drawRoundedRect(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal,
-                  theme.m3.m3surfaceContainer, theme.colors.colLayer0Border,
-                  1.0);
-
-  cairo_save(cr);
-  roundedRectPath(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal);
-  cairo_clip(cr);
-
-  double offX = (w - bgW) * 0.5 - theme.elevationMargin;
-  double offY = bgY - theme.elevationMargin;
-  cairo_translate(cr, offX, offY);
-
-  for (size_t i = 0; i < cards.size(); ++i) {
-    const auto &c = cards[i];
-    bool isCardHover = (static_cast<int>(i) == hoveredCard_);
-    if (isCardHover) {
-      ldock::ui::drawRoundedRect(cr, c.cardRect.x, c.cardRect.y, c.cardRect.w,
-                      c.cardRect.h, theme.roundingSmall,
-                      Color::transparentize(theme.colors.colOnLayer0, 0.93));
-    }
-
-    // Title + Close button
-    double titleW = std::max(20.0, c.cardRect.w - kControlsH - 12.0);
-    drawText(cr, c.title, theme.fontMain, theme.fontSmall, theme.m3.m3onSurface,
-             c.cardRect.x + 6.0, c.cardRect.y, titleW, kControlsH,
-             TextAlign::Left, false, 450);
-
-    bool isCloseHover = (static_cast<int>(i) == hoveredClose_);
-    if (isCloseHover) {
-      ldock::ui::drawRoundedRect(cr, c.closeRect.x + 2, c.closeRect.y + 2,
-                      c.closeRect.w - 4, c.closeRect.h - 4, 13.0,
-                      Color::transparentize(theme.colors.colOnLayer0, 0.88));
-    }
-    ldock::ui::drawMaterialSymbol(cr, "close", theme.fontNormal, theme.m3.m3onSurface,
-                       c.closeRect.x + c.closeRect.w * 0.5,
-                       c.closeRect.y + c.closeRect.h * 0.5);
-
-    // Live window thumbnail
-    cairo_surface_t *cap = wl_.getWindowCaptureSurface(c.toplevelId);
-    if (cap) {
-      drawSurfaceScaled(cr, cap, c.thumbRect.x, c.thumbRect.y, c.thumbRect.w,
-                        c.thumbRect.h, theme.roundingSmall);
-    } else {
-      ldock::ui::drawRoundedRect(cr, c.thumbRect.x, c.thumbRect.y, c.thumbRect.w,
-                      c.thumbRect.h, theme.roundingSmall,
-                      theme.colors.colLayer1);
-      std::string iconName =
-          desktop_.guessIcon(entry_.appId, [this](const std::string &n) {
-            return icons_.iconExists(n);
-          });
-      if (auto *iconSurf = icons_.getIconSurface(iconName, 48)) {
-        drawSurfaceScaled(cr, iconSurf,
-                          c.thumbRect.x + (c.thumbRect.w - 48) * 0.5,
-                          c.thumbRect.y + (c.thumbRect.h - 48) * 0.5, 48, 48);
-      }
-    }
-  }
-
-  cairo_restore(cr);
-
-  if (useGroup) {
-    cairo_pop_group_to_source(cr);
-    cairo_paint_with_alpha(cr, op);
-  }
-}
-
-void PreviewPopup::handleMotion(double x, double y) {
-  pointerX_ = x;
-  pointerY_ = y;
-  std::vector<CardLayout> cards;
-  double bgW = 0.0, bgH = 0.0;
-  computeLayout(cards, bgW, bgH);
-
-  int nextCard = -1;
-  int nextClose = -1;
-  for (size_t i = 0; i < cards.size(); ++i) {
-    if (cards[i].closeRect.contains(x, y)) {
-      nextClose = static_cast<int>(i);
-      nextCard = static_cast<int>(i);
-      break;
-    }
-    if (cards[i].cardRect.contains(x, y)) {
-      nextCard = static_cast<int>(i);
-      break;
-    }
-  }
-  if (nextCard != hoveredCard_ || nextClose != hoveredClose_) {
-    hoveredCard_ = nextCard;
-    hoveredClose_ = nextClose;
-    wl_.setCursor(nextCard >= 0 ? CursorKind::Pointer : CursorKind::Default);
-    surface_.requestFrame();
-  }
-}
-
-void PreviewPopup::handleButton(uint32_t button, bool pressed, double x,
-                                double y) {
-  handleMotion(x, y);
-  if (pressed) {
-    pressedCard_ = hoveredCard_;
-    pressedClose_ = hoveredClose_;
-    return;
-  }
-
-  std::vector<CardLayout> cards;
-  double bgW = 0.0, bgH = 0.0;
-  computeLayout(cards, bgW, bgH);
-
-  if (button == BTN_LEFT) {
-    if (hoveredClose_ >= 0 && hoveredClose_ == pressedClose_ &&
-        hoveredClose_ < static_cast<int>(cards.size())) {
-      wl_.closeToplevel(cards[hoveredClose_].toplevelId);
-    } else if (hoveredCard_ >= 0 && hoveredCard_ == pressedCard_ &&
-               hoveredCard_ < static_cast<int>(cards.size())) {
-      wl_.activateToplevel(cards[hoveredCard_].toplevelId);
-      hideImmediate();
-    }
-  } else if (button == BTN_MIDDLE) {
-    if (hoveredCard_ >= 0 && hoveredCard_ < static_cast<int>(cards.size())) {
-      wl_.closeToplevel(cards[hoveredCard_].toplevelId);
-    }
-  }
-  pressedCard_ = -1;
-  pressedClose_ = -1;
 }
 
 void PreviewPopup::handleDndEnter(double x, double y) {
@@ -478,12 +497,11 @@ void PreviewPopup::handleDndEnter(double x, double y) {
 }
 
 void PreviewPopup::handleDndMotion(double x, double y) {
-  std::vector<CardLayout> cards;
-  double bgW = 0.0, bgH = 0.0;
-  computeLayout(cards, bgW, bgH);
-  for (const auto &c : cards) {
-    if (c.cardRect.contains(x, y)) {
-      wl_.activateToplevel(c.toplevelId);
+  for (const auto &c : lastCards_) {
+    ltk::Rect r{};
+    if (c.nodeId != 0 && host_.ui().findNodeRect(c.nodeId, r) &&
+        r.contains(x, y)) {
+      toplevels_.activate(c.toplevelId);
       break;
     }
   }

@@ -5,43 +5,20 @@
 #include "services/DesktopEntries.hpp"
 #include "services/IconTheme.hpp"
 #include "services/TaskbarApps.hpp"
-#include "wayland/WaylandApp.hpp"
+
+#include <logical-toolkit/SurfaceHost.hpp>
 
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
+struct zwlr_layer_surface_v1;
+
 namespace ldock::ui {
 
 class FolderPopup {
 public:
-  FolderPopup(WaylandApp &wl, ConfigManager &cfg, IconTheme &icons,
-              TaskbarApps &taskbar);
-  ~FolderPopup();
-
-  void openForFolder(wl_output *output, double anchorCenterX,
-                     double dockActiveSurfaceHeight,
-                     const std::string &folderAppId, uint64_t nowMs);
-  void close(uint64_t nowMs);
-  void hideImmediate();
-
-  bool isVisible() const { return visible_ || openProgress_.value() > 0.001; }
-  bool isShowing() const { return show_; }
-  const std::string &activeAppId() const {
-    return show_ ? targetAppId_ : emptyStr_;
-  }
-  int inotifyFd() const { return inotifyFd_; }
-  void processInotify();
-  void requestRedraw() { surface_.requestFrame(); }
-  void invalidateChromeCache();
-
-  void tick(uint64_t nowMs);
-  uint64_t nextWakeupMs(uint64_t nowMs) const;
-
-  std::function<void()> onVisibilityChanged;
-
-private:
   struct FileItem {
     std::string name;
     std::string path;
@@ -53,105 +30,119 @@ private:
     std::string iconName;
   };
 
-  struct HeaderBtn {
-    Rect rect;
-    std::string icon;
-    bool active = false;
-    bool visible = true;
-    std::function<void()> onClick;
-  };
+  FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg, IconTheme &icons,
+              TaskbarApps &taskbar);
+  ~FolderPopup();
 
-  struct OverlayActionRow {
-    Rect rect;
-    std::string icon;
-    std::string label;
-    bool destructive = false;
-    std::function<void()> onClick;
-  };
+  void openForFolder(zwlr_layer_surface_v1 *parentDockLayer, int anchorLocalX,
+                     int anchorLocalY, const std::string &folderAppId,
+                     uint64_t nowMs);
+  void close(uint64_t nowMs);
+  void hideImmediate();
+  void setTheme(const ltk::Theme &theme) { host_.setTheme(theme); }
 
+  bool isVisible() const { return visible_ || host_.isPopupClosing(); }
+  bool isShowing() const { return show_; }
+  const std::string &activeAppId() const {
+    return show_ ? targetAppId_ : emptyStr_;
+  }
+  void requestRedraw() {
+    if (surface_.isCreated())
+      host_.requestRedraw();
+  }
+
+  void tick(uint64_t nowMs);
+  uint64_t nextWakeupMs(uint64_t nowMs) const;
+
+  // Declarative builder shared with offscreen snapshot tests.
+  static void buildDeclarativePopup(
+      ltk::UiContext &ui, const std::string &folderTitle,
+      const std::vector<FileItem> &items, IconTheme &icons, bool gridMode,
+      bool sortByDate, bool showHidden, bool canGoBack, double bodyHeight,
+      double effProgress, bool dndHover, const std::string &toast,
+      bool hasActionOverlay, const FileItem &actionTarget,
+      std::function<void()> onBack, std::function<void()> onToggleGrid,
+      std::function<void()> onToggleSort, std::function<void()> onToggleHidden,
+      std::function<void()> onOpenFolder,
+      std::function<void(const FileItem &)> onItemClick,
+      std::function<void(const FileItem &)> onItemRightClick,
+      std::function<void(const FileItem &, ltk::Vec2 delta, int phase)>
+          onItemDrag,
+      std::function<void()> onDismissOverlay,
+      std::function<void(int actionIdx)> onOverlayAction,
+      std::function<void(const FileItem &, ltk::WidgetId)> onRecordItemId = {},
+      std::function<void(ltk::WidgetId)> onRecordScrollId = {});
+
+  std::function<void()> onVisibilityChanged;
+
+private:
   bool gridMode() const { return cfg_.config().folderGridMode; }
   bool sortByDate() const { return cfg_.config().folderSortByDate; }
   bool showHidden() const { return cfg_.config().folderShowHidden; }
 
   void loadDirectory();
   void updateDirWatch();
+  void processInotify();
   void navigateInto(const std::string &path);
   void navigateBack();
+  void resetScroll();
   void showToast(const std::string &msg, uint64_t nowMs);
 
   double targetBodyHeight() const;
   double targetTotalHeight() const;
-  double maxScroll() const;
 
+  void buildUi(ltk::UiContext &ui);
   void openSurface(uint64_t nowMs);
   void closeSurface();
-  void render(cairo_t *cr, int w, int h);
-
-  void handleMotion(double x, double y);
-  void handleButton(uint32_t button, bool pressed, double x, double y);
-  void handleAxis(double dx, double dy);
-  void handleKey(uint32_t keysym, uint32_t mods, const std::string &utf8);
-  void handleDndDrop(double x, double y, const std::vector<std::string> &uris);
-
-  std::vector<HeaderBtn> buildHeaderButtons() const;
-  std::vector<OverlayActionRow> buildOverlayActions() const;
-  void openActionOverlay(const FileItem &item);
+  void handleDndDrop(const std::vector<std::string> &uris);
+  void startDragForItem(const FileItem &item);
+  void handleOverlayAction(int actionIdx);
 
   static std::string guessMimeIconByName(const std::string &fileName);
   static bool isImageFile(const std::string &fileName);
   static std::string formatSize(uint64_t bytes);
-  static std::string encodeFileUri(const std::string &path);
 
-  WaylandApp &wl_;
+  ltk::wayland::AppLoop &wl_;
   ConfigManager &cfg_;
   IconTheme &icons_;
   TaskbarApps &taskbar_;
-  LayerSurface surface_;
+  ltk::wayland::PopupSurface surface_;
+  ltk::SurfaceHost host_;
 
-  wl_output *output_ = nullptr;
+  zwlr_layer_surface_v1 *parentDockLayer_ = nullptr;
+  int anchorLocalX_ = 0;
+  int anchorLocalY_ = 0;
   std::string targetAppId_;
   std::string rootFolderPath_;
   std::string currentPath_;
   std::vector<std::string> navStack_;
-  double anchorCenterX_ = 0.0;
-  double dockSurfaceHeight_ = 69.0;
 
   std::vector<FileItem> items_;
-  double scrollY_ = 0.0;
+  std::vector<std::pair<std::string, ltk::WidgetId>> itemNodeIds_;
+  ltk::WidgetId scrollWidgetId_ = 0;
+  bool resetScrollPending_ = false;
 
   bool show_ = false;
   bool visible_ = false;
   bool closedByDrag_ = false;
-  AnimValue openProgress_{0.0};
-  AnimValue dragHideProgress_{1.0};
-  AnimValue animBodyHeight_{140.0};
-
-  cairo_surface_t *chromeCache_ = nullptr;
-  int chromeW_ = 0;
-  int chromeH_ = 0;
-  double chromeBoxH_ = 0.0;
+  SpringValue animBodyHeight_{140.0};
 
   std::string lastClearedAppId_;
   uint64_t lastClearedTimeMs_ = 0;
 
   bool hasActionTarget_ = false;
   FileItem actionTarget_;
-  int hoveredOverlayIdx_ = -1;
-
   std::string statusToast_;
   uint64_t toastExpireMs_ = 0;
 
-  int hoveredHeaderBtn_ = -1;
-  int hoveredItemIdx_ = -1;
-  int pressedItemIdx_ = -1;
-  bool pointerPressed_ = false;
-  double pressX_ = 0.0;
-  double pressY_ = 0.0;
   bool dragStarted_ = false;
+  double dragAccumX_ = 0.0;
+  double dragAccumY_ = 0.0;
   bool dndHoverOverPopup_ = false;
 
   int inotifyFd_ = -1;
   int inotifyWd_ = -1;
+  int inotifyWatch_ = 0;
   uint64_t dirReloadAtMs_ = 0;
 
   inline static const std::string emptyStr_;

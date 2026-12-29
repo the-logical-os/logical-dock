@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/Types.hpp"
-#include <cairo/cairo.h>
+
 #include <condition_variable>
 #include <cstdint>
 #include <list>
@@ -29,18 +29,16 @@ public:
   bool iconExists(const std::string &nameOrPath);
   std::string resolveIconPath(const std::string &nameOrPath);
 
-  // Returned surfaces are owned by IconTheme cache (do NOT destroy them)
-  cairo_surface_t *getIconSurface(const std::string &nameOrPath, int pixelSize);
-  cairo_surface_t *getMonochromeSurface(const std::string &nameOrPath,
-                                        int pixelSize, const Color &primary);
-  cairo_surface_t *getSquircleBackdropSurface(const std::string &nameOrPath,
-                                              int tileSize);
-  cairo_surface_t *getImageThumbnail(const std::string &imagePath,
-                                     int pixelSize, bool asyncOnly = false);
+  ltk::Image getIcon(const std::string &nameOrPath, int pixelSize);
+  ltk::Image getMonochromeIcon(const std::string &nameOrPath, int pixelSize,
+                               const Color &primary);
+  ltk::Image getSquircleBackdrop(const std::string &nameOrPath, int tileSize);
+  ltk::Image getImageThumbnail(const std::string &imagePath, int pixelSize,
+                               bool asyncOnly = false);
 
 private:
   struct ThumbCacheEntry {
-    cairo_surface_t *surf = nullptr;
+    ltk::Image image;
     std::list<std::string>::iterator lruIt;
   };
 
@@ -52,7 +50,8 @@ private:
 
   struct ThumbResult {
     std::string key;
-    int pixelSize = 0;
+    int width = 0;
+    int height = 0;
     uint64_t generation = 0;
     std::vector<uint32_t> pixels;
   };
@@ -60,17 +59,16 @@ private:
   void collectThemeChain(const std::string &themeName,
                          std::vector<std::string> &outChain);
   std::string findInSearchDirs(const std::string &iconName) const;
-  cairo_surface_t *loadRawSurface(const std::string &filePath, int targetSize,
-                                  bool cropAspect);
 
   void startThumbWorker();
   void stopThumbWorker();
   void thumbWorkerLoop();
   void enqueueThumbRequest(const std::string &key, const std::string &imagePath,
                            int pixelSize);
-  void insertThumbLru(const std::string &key, cairo_surface_t *surf);
-  std::vector<uint32_t> decodeThumbnailPixels(const std::string &imagePath,
-                                              int pixelSize) const;
+  void insertThumbLru(const std::string &key, ltk::Image image);
+  bool decodeThumbnailPixels(const std::string &imagePath, int pixelSize,
+                             int &outW, int &outH,
+                             std::vector<uint32_t> &outPixels) const;
 
   std::vector<std::string> iconBaseDirs_;
   std::vector<std::string> themeChain_;
@@ -79,9 +77,9 @@ private:
   std::string xdgThumbLargeDir_;
 
   std::unordered_map<std::string, std::string> pathCache_;
-  std::unordered_map<std::string, cairo_surface_t *> iconCache_;
-  std::unordered_map<std::string, cairo_surface_t *> monoCache_;
-  std::unordered_map<std::string, cairo_surface_t *> backdropCache_;
+  std::unordered_map<std::string, ltk::Image> iconCache_;
+  std::unordered_map<std::string, ltk::Image> monoCache_;
+  std::unordered_map<std::string, ltk::Image> backdropCache_;
 
   std::list<std::string> thumbLruOrder_;
   std::unordered_map<std::string, ThumbCacheEntry> thumbLruMap_;

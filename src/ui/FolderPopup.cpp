@@ -1,17 +1,16 @@
-#include <logical-core/Clipboard.hpp>
 #include "ui/FolderPopup.hpp"
-#include "ui/CairoHelpers.hpp"
-#include "wayland/WlrLayerShellProtocol.hpp"
+#include "core/UriUtils.hpp"
+
+#include <logical-core/Clipboard.hpp>
+#include <logical-core/Time.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
-#include <linux/input-event-codes.h>
 #include <malloc.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -51,59 +50,116 @@ int64_t timespecToNs(const struct timespec &ts) {
 
 } // namespace
 
-FolderPopup::FolderPopup(WaylandApp &wl, ConfigManager &cfg, IconTheme &icons,
-                         TaskbarApps &taskbar)
-    : wl_(wl), cfg_(cfg), icons_(icons), taskbar_(taskbar), surface_(wl) {
+FolderPopup::FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg,
+                         IconTheme &icons, TaskbarApps &taskbar)
+    : wl_(wl), cfg_(cfg), icons_(icons), taskbar_(taskbar), surface_(wl),
+      host_(wl, surface_, cfg.theme()) {
   inotifyFd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (inotifyFd_ >= 0) {
+    inotifyWatch_ =
+        wl_.watchFd(inotifyFd_, POLLIN, [this](int, short) { processInotify(); });
+  }
 
-  surface_.onRender = [this](cairo_t *cr, int w, int h) { render(cr, w, h); };
-  surface_.onPointerLeave = [this]() {
-    hoveredHeaderBtn_ = -1;
-    hoveredItemIdx_ = -1;
-    hoveredOverlayIdx_ = -1;
-    wl_.setCursor(CursorKind::Default);
-    surface_.requestFrame();
+  surface_.onConfigured = [this](int, int) {
+    if (show_ && !host_.isPopupClosing() && !closedByDrag_ &&
+        surface_.wlSurface()) {
+      wl_.addDismissableSurface(surface_.wlSurface(), [this]() {
+        lastClearedAppId_ = targetAppId_;
+        lastClearedTimeMs_ = lcore::steadyNowMs();
+        close(lastClearedTimeMs_);
+      });
+    }
+    host_.requestRedraw();
   };
-  surface_.onPointerMotion = [this](double x, double y, uint32_t) {
-    handleMotion(x, y);
+  surface_.onClosed = [this]() {
+    show_ = false;
+    visible_ = false;
+    hasActionTarget_ = false;
+    host_.resetPopupAnimation();
+    if (onVisibilityChanged)
+      onVisibilityChanged();
   };
-  surface_.onPointerButton = [this](uint32_t btn, bool pressed, double x,
-                                    double y, uint32_t) {
-    handleButton(btn, pressed, x, y);
+
+  host_.setBuild([this](ltk::UiContext &ui) { buildUi(ui); });
+  host_.onBeforeKey = [this](const ltk::wayland::KeyEvent &ev) {
+    if (!ev.pressed)
+      return false;
+    if (ev.keysym == XKB_KEY_Escape) {
+      if (hasActionTarget_) {
+        hasActionTarget_ = false;
+        host_.requestRedraw();
+      } else {
+        close(lcore::steadyNowMs());
+      }
+      return true;
+    }
+    if (ev.keysym == XKB_KEY_BackSpace) {
+      if (hasActionTarget_) {
+        hasActionTarget_ = false;
+        host_.requestRedraw();
+      } else {
+        navigateBack();
+      }
+      return true;
+    }
+    return false;
   };
-  surface_.onPointerAxis = [this](double dx, double dy) { handleAxis(dx, dy); };
-  surface_.onKey = [this](uint32_t sym, uint32_t mods,
-                          const std::string &utf8) {
-    handleKey(sym, mods, utf8);
+  host_.onBeforePointerButton = [this](const ltk::wayland::PointerButtonEvent &ev) {
+    if (!ev.pressed && ev.button == ltk::kMouseMiddle && !hasActionTarget_) {
+      for (const auto &kv : itemNodeIds_) {
+        ltk::Rect r{};
+        if (kv.second != 0 && host_.ui().findNodeRect(kv.second, r) &&
+            r.contains(ev.x, ev.y)) {
+          DesktopEntries::execDetached({"xdg-open", kv.first});
+          close(lcore::steadyNowMs());
+          return true;
+        }
+      }
+    }
+    return false;
   };
-  surface_.onDndEnter = [this](double, double,
-                               const std::vector<std::string> &) {
-    dndHoverOverPopup_ = true;
-    surface_.requestFrame();
+
+  surface_.dnd.onEnter = [this](double, double,
+                                const std::vector<std::string> &mimes) {
+    for (const auto &m : mimes) {
+      if (m == "text/uri-list") {
+        dndHoverOverPopup_ = true;
+        host_.requestRedraw();
+        return std::string("text/uri-list");
+      }
+    }
+    return std::string();
   };
-  surface_.onDndLeave = [this]() {
+  surface_.dnd.onLeave = [this]() {
     dndHoverOverPopup_ = false;
-    surface_.requestFrame();
+    host_.requestRedraw();
   };
-  surface_.onDndDrop = [this](double x, double y,
-                              const std::vector<std::string> &uris) {
+  surface_.dnd.onDrop = [this](const std::string &, const std::string &data) {
     dndHoverOverPopup_ = false;
-    handleDndDrop(x, y, uris);
+    handleDndDrop(parseUriList(data));
   };
 }
 
 FolderPopup::~FolderPopup() {
+  surface_.onConfigured = nullptr;
+  surface_.onClosed = nullptr;
   closeSurface();
+  if (inotifyWatch_ != 0) {
+    wl_.unwatchFd(inotifyWatch_);
+    inotifyWatch_ = 0;
+  }
   if (inotifyFd_ >= 0) {
     close(inotifyFd_);
     inotifyFd_ = -1;
   }
 }
 
-void FolderPopup::openForFolder(wl_output *output, double anchorCenterX,
-                                double dockActiveSurfaceHeight,
+void FolderPopup::openForFolder(zwlr_layer_surface_v1 *parentDockLayer,
+                                int anchorLocalX, int anchorLocalY,
                                 const std::string &folderAppId,
                                 uint64_t nowMs) {
+  if (!parentDockLayer)
+    return;
   std::string path = TaskbarApps::folderPathForId(folderAppId);
   if (path.empty())
     return;
@@ -119,46 +175,52 @@ void FolderPopup::openForFolder(wl_output *output, double anchorCenterX,
     return;
   }
 
-  output_ = output;
-  anchorCenterX_ = anchorCenterX;
-  dockSurfaceHeight_ = dockActiveSurfaceHeight;
+  parentDockLayer_ = parentDockLayer;
+  anchorLocalX_ = anchorLocalX;
+  anchorLocalY_ = anchorLocalY;
   targetAppId_ = folderAppId;
   rootFolderPath_ = path;
   currentPath_ = path;
   navStack_.clear();
   hasActionTarget_ = false;
   closedByDrag_ = false;
-  dragHideProgress_.setImmediate(1.0);
-  scrollY_ = 0.0;
+  dragStarted_ = false;
   statusToast_.clear();
+  host_.setTheme(cfg_.theme());
 
   loadDirectory();
   updateDirWatch();
+  resetScroll();
 
   show_ = true;
-  openProgress_.animateTo(1.0, 220.0, EasingType::OutCubic, nowMs);
   animBodyHeight_.setImmediate(targetBodyHeight());
   openSurface(nowMs);
   if (onVisibilityChanged)
     onVisibilityChanged();
 }
 
-void FolderPopup::close(uint64_t nowMs) {
+void FolderPopup::close(uint64_t /*nowMs*/) {
   if (!show_)
     return;
   show_ = false;
   hasActionTarget_ = false;
-  wl_.stopFocusGrab();
-  openProgress_.animateTo(0.0, 140.0, EasingType::InQuad, nowMs);
+  if (surface_.wlSurface())
+    wl_.removeDismissableSurface(surface_.wlSurface());
+  if (surface_.clearInputRegion())
+    surface_.commit();
+  if (!surface_.isConfigured() || ltk::snapAnimations()) {
+    closeSurface();
+    return;
+  }
   if (onVisibilityChanged)
     onVisibilityChanged();
+  host_.closeToPivot([this]() { closeSurface(); });
 }
 
 void FolderPopup::hideImmediate() {
   show_ = false;
   hasActionTarget_ = false;
-  wl_.stopFocusGrab();
-  openProgress_.setImmediate(0.0);
+  host_.resetPopupAnimation();
   closeSurface();
 }
 
@@ -234,22 +296,6 @@ std::string FolderPopup::formatSize(uint64_t bytes) {
   return std::string(buf);
 }
 
-std::string FolderPopup::encodeFileUri(const std::string &path) {
-  std::string out = "file://";
-  out.reserve(path.size() + 16);
-  for (unsigned char c : path) {
-    if (std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' ||
-        c == '~') {
-      out.push_back(static_cast<char>(c));
-    } else {
-      char buf[4];
-      std::snprintf(buf, sizeof(buf), "%%%02X", c);
-      out += buf;
-    }
-  }
-  return out;
-}
-
 void FolderPopup::loadDirectory() {
   items_.clear();
   if (currentPath_.empty())
@@ -259,7 +305,6 @@ void FolderPopup::loadDirectory() {
   if (!dir)
     return;
   int dfd = dirfd(dir);
-
   const bool includeHidden = showHidden();
   const bool strictDateSort = sortByDate();
   const bool rootIsSlash = (currentPath_ == "/");
@@ -269,12 +314,10 @@ void FolderPopup::loadDirectory() {
     if (!cname || cname[0] == '\0')
       continue;
     if (cname[0] == '.' &&
-        (cname[1] == '\0' || (cname[1] == '.' && cname[2] == '\0'))) {
+        (cname[1] == '\0' || (cname[1] == '.' && cname[2] == '\0')))
       continue;
-    }
-    if (!includeHidden && cname[0] == '.') {
+    if (!includeHidden && cname[0] == '.')
       continue;
-    }
 
     FileItem item;
     item.name = cname;
@@ -289,10 +332,8 @@ void FolderPopup::loadDirectory() {
       uint16_t ftype = stx.stx_mode & S_IFMT;
       isLink = (ftype == S_IFLNK);
       item.isDir = (ftype == S_IFDIR);
-      if (!item.isDir && !isLink && (stx.stx_mask & STATX_SIZE)) {
+      if (!item.isDir && !isLink && (stx.stx_mask & STATX_SIZE))
         item.sizeBytes = static_cast<uint64_t>(stx.stx_size);
-      }
-
       int64_t bestNs = 0;
       if (stx.stx_mask & STATX_MTIME)
         bestNs = std::max(bestNs, statxTsToNs(stx.stx_mtime));
@@ -306,9 +347,8 @@ void FolderPopup::loadDirectory() {
       if (fstatat(dfd, cname, &lst, AT_SYMLINK_NOFOLLOW) == 0) {
         isLink = S_ISLNK(lst.st_mode);
         item.isDir = S_ISDIR(lst.st_mode);
-        if (!item.isDir && !isLink) {
+        if (!item.isDir && !isLink)
           item.sizeBytes = static_cast<uint64_t>(lst.st_size);
-        }
         item.sortTimeNs =
             std::max(timespecToNs(lst.st_mtim), timespecToNs(lst.st_ctim));
       }
@@ -339,8 +379,6 @@ void FolderPopup::loadDirectory() {
   std::sort(items_.begin(), items_.end(),
             [strictDateSort](const FileItem &a, const FileItem &b) {
               if (strictDateSort) {
-                // Strictly chronological newest-first across ALL items (files &
-                // folders alike, like Downloads)
                 if (a.sortTimeNs != b.sortTimeNs)
                   return a.sortTimeNs > b.sortTimeNs;
                 return lessCaseInsensitive(a.name, b.name);
@@ -349,8 +387,6 @@ void FolderPopup::loadDirectory() {
                 return a.isDir > b.isDir;
               return lessCaseInsensitive(a.name, b.name);
             });
-
-  scrollY_ = std::clamp(scrollY_, 0.0, maxScroll());
 }
 
 void FolderPopup::updateDirWatch() {
@@ -361,10 +397,10 @@ void FolderPopup::updateDirWatch() {
     inotifyWd_ = -1;
   }
   if (!currentPath_.empty()) {
-    inotifyWd_ =
-        inotify_add_watch(inotifyFd_, currentPath_.c_str(),
-                          IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
-                              IN_CLOSE_WRITE | IN_ATTRIB);
+    inotifyWd_ = inotify_add_watch(
+        inotifyFd_, currentPath_.c_str(),
+        IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE |
+            IN_ATTRIB);
   }
 }
 
@@ -373,15 +409,16 @@ void FolderPopup::processInotify() {
     return;
   char buf[2048] __attribute__((aligned(__alignof__(struct inotify_event))));
   bool changed = false;
-  while (true) {
-    ssize_t n = read(inotifyFd_, buf, sizeof(buf));
-    if (n <= 0)
-      break;
+  while (read(inotifyFd_, buf, sizeof(buf)) > 0)
     changed = true;
-  }
-  if (changed && show_) {
-    dirReloadAtMs_ = WaylandApp::nowMs() + 60;
-  }
+  if (changed && show_)
+    dirReloadAtMs_ = lcore::steadyNowMs() + 60;
+}
+
+void FolderPopup::resetScroll() {
+  resetScrollPending_ = true;
+  if (scrollWidgetId_ != 0)
+    host_.ui().setScrollOffsetByWidgetId(scrollWidgetId_, 0.0, 0.0, false);
 }
 
 void FolderPopup::navigateInto(const std::string &path) {
@@ -390,12 +427,12 @@ void FolderPopup::navigateInto(const std::string &path) {
   hasActionTarget_ = false;
   navStack_.push_back(currentPath_);
   currentPath_ = path;
-  scrollY_ = 0.0;
   loadDirectory();
   updateDirWatch();
-  animBodyHeight_.animateTo(targetBodyHeight(), 180.0, EasingType::OutCubic,
-                            WaylandApp::nowMs());
-  surface_.requestFrame();
+  resetScroll();
+  animBodyHeight_.animateTo(targetBodyHeight(), SpringSpec::PixelFast(),
+                            lcore::steadyNowMs());
+  host_.requestRedraw();
 }
 
 void FolderPopup::navigateBack() {
@@ -404,18 +441,18 @@ void FolderPopup::navigateBack() {
     return;
   currentPath_ = navStack_.back();
   navStack_.pop_back();
-  scrollY_ = 0.0;
   loadDirectory();
   updateDirWatch();
-  animBodyHeight_.animateTo(targetBodyHeight(), 180.0, EasingType::OutCubic,
-                            WaylandApp::nowMs());
-  surface_.requestFrame();
+  resetScroll();
+  animBodyHeight_.animateTo(targetBodyHeight(), SpringSpec::PixelFast(),
+                            lcore::steadyNowMs());
+  host_.requestRedraw();
 }
 
 void FolderPopup::showToast(const std::string &msg, uint64_t nowMs) {
   statusToast_ = msg;
   toastExpireMs_ = nowMs + 1600;
-  surface_.requestFrame();
+  host_.requestRedraw();
 }
 
 double FolderPopup::targetBodyHeight() const {
@@ -423,96 +460,71 @@ double FolderPopup::targetBodyHeight() const {
     return 140.0;
   if (gridMode()) {
     int rows = static_cast<int>((items_.size() + 2) / 3);
-    double h = rows * 96.0 + 8.0;
-    return std::clamp(h, kMinBodyHeight, kMaxBodyHeight);
-  } else {
-    double h = items_.size() * 44.0 + 8.0;
-    return std::clamp(h, kMinBodyHeight, kMaxBodyHeight);
+    return std::clamp(rows * 96.0 + 8.0, kMinBodyHeight, kMaxBodyHeight);
   }
+  return std::clamp(items_.size() * 44.0 + 8.0, kMinBodyHeight, kMaxBodyHeight);
 }
 
 double FolderPopup::targetTotalHeight() const {
-  return kHeaderHeight + animBodyHeight_.value() + kPopupPadding * 2.0;
-}
-
-double FolderPopup::maxScroll() const {
-  double contentH = 0.0;
-  if (gridMode()) {
-    int rows = static_cast<int>((items_.size() + 2) / 3);
-    contentH = rows * 96.0 + 8.0;
-  } else {
-    contentH = items_.size() * 44.0 + 8.0;
-  }
-  return std::max(0.0, contentH - targetBodyHeight());
+  return kHeaderHeight + 1.0 + animBodyHeight_.value() + kPopupPadding * 2.0;
 }
 
 void FolderPopup::openSurface(uint64_t /*nowMs*/) {
-  const auto &theme = cfg_.theme();
-  double maxSurfH = kHeaderHeight + kMaxBodyHeight + kPopupPadding * 2.0 +
-                    theme.elevationMargin * 2.0 + 12.0;
-  int surfW =
-      static_cast<int>(std::ceil(kPopupWidth + theme.elevationMargin * 2.0));
+  const double elev = DockMetrics::kElevationMargin;
+  double maxSurfH = kHeaderHeight + 1.0 + kMaxBodyHeight + kPopupPadding * 2.0 +
+                    elev * 2.0 + 12.0;
+  int surfW = static_cast<int>(std::ceil(kPopupWidth + elev * 2.0));
   int surfH = static_cast<int>(std::ceil(maxSurfH));
 
-  OutputInfo *outInfo = wl_.findOutputByWl(output_);
-  int scrW = outInfo ? outInfo->width : 1920;
-  int leftMargin = static_cast<int>(std::round(anchorCenterX_ - surfW * 0.5));
-  leftMargin = std::clamp(leftMargin, 4, std::max(4, scrW - surfW - 4));
-  // dockSurfaceHeight_ carries panelTopFromBottom; place visible bottom edge
-  // 8px above dock panel top
-  int bottomMargin = static_cast<int>(
-      std::round(dockSurfaceHeight_ + 8.0 - theme.elevationMargin));
+  double curH = targetTotalHeight();
+  int boxY = static_cast<int>(std::floor(surfH - elev - curH));
+
+  ltk::wayland::PopupConfig pcfg;
+  pcfg.parentLayer = parentDockLayer_;
+  pcfg.width = surfW;
+  pcfg.height = surfH;
+  pcfg.anchorRect = {anchorLocalX_, anchorLocalY_, 1, 1};
+  pcfg.placement = ltk::wayland::PopupPlacement::Above;
+  pcfg.offsetY = -8 + static_cast<int>(elev);
+  pcfg.grab = false;
+  pcfg.interactive = true;
+  pcfg.hasCustomInputRect = true;
+  pcfg.inputRect = {static_cast<int>(elev), boxY,
+                    static_cast<int>(std::ceil(kPopupWidth)),
+                    static_cast<int>(std::ceil(curH))};
 
   if (!surface_.isCreated()) {
-    uint32_t anchor =
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
-    surface_.create(output_, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, anchor, surfW,
-                    surfH, "logical-dock:folder",
-                    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
-    surface_.setExclusiveZone(-1);
+    surface_.create(pcfg);
+  } else if (!surface_.reposition(pcfg)) {
+    closeSurface();
+    surface_.create(pcfg);
   }
-  surface_.setMargins(0, 0, bottomMargin, leftMargin);
 
-  double curH = targetTotalHeight();
-  int boxY = static_cast<int>(std::floor(surfH - theme.elevationMargin - curH));
-  surface_.setInputRect(static_cast<int>(theme.elevationMargin), boxY,
-                        static_cast<int>(std::ceil(kPopupWidth)),
-                        static_cast<int>(std::ceil(curH)));
-  surface_.commitState();
-
-  wl_.startFocusGrab({surface_.surface()}, [this]() {
-    lastClearedAppId_ = targetAppId_;
-    lastClearedTimeMs_ = WaylandApp::nowMs();
-    close(lastClearedTimeMs_);
-  });
-
+  host_.openFromPivot({surfW * 0.5, surfH - elev});
+  if (surface_.isConfigured() && surface_.wlSurface()) {
+    wl_.addDismissableSurface(surface_.wlSurface(), [this]() {
+      lastClearedAppId_ = targetAppId_;
+      lastClearedTimeMs_ = lcore::steadyNowMs();
+      close(lastClearedTimeMs_);
+    });
+  }
   visible_ = true;
-  surface_.requestFrame();
-}
-
-void FolderPopup::invalidateChromeCache() {
-  if (chromeCache_) {
-    cairo_surface_destroy(chromeCache_);
-    chromeCache_ = nullptr;
-  }
-  chromeW_ = 0;
-  chromeH_ = 0;
-  chromeBoxH_ = 0.0;
+  host_.requestRedraw();
 }
 
 void FolderPopup::closeSurface() {
-  invalidateChromeCache();
-  wl_.stopFocusGrab();
+  if (surface_.wlSurface())
+    wl_.removeDismissableSurface(surface_.wlSurface());
   if (inotifyFd_ >= 0 && inotifyWd_ >= 0) {
     inotify_rm_watch(inotifyFd_, inotifyWd_);
     inotifyWd_ = -1;
   }
   bool wasCreated = surface_.isCreated();
-  if (wasCreated) {
+  if (wasCreated)
     surface_.destroy();
-  }
   items_.clear();
   items_.shrink_to_fit();
+  itemNodeIds_.clear();
   icons_.clearThumbnailCache();
   if (wasCreated)
     malloc_trim(0);
@@ -525,192 +537,79 @@ void FolderPopup::tick(uint64_t nowMs) {
   if (dirReloadAtMs_ > 0 && nowMs >= dirReloadAtMs_) {
     dirReloadAtMs_ = 0;
     loadDirectory();
-    animBodyHeight_.animateTo(targetBodyHeight(), 180.0, EasingType::OutCubic,
+    animBodyHeight_.animateTo(targetBodyHeight(), SpringSpec::PixelFast(),
                               nowMs);
-    surface_.requestFrame();
+    host_.requestRedraw();
   }
 
   if (!statusToast_.empty() && nowMs >= toastExpireMs_) {
     statusToast_.clear();
-    surface_.requestFrame();
+    host_.requestRedraw();
   }
 
   if (!visible_ && !show_)
     return;
 
-  bool anim = openProgress_.update(nowMs);
-  anim |= dragHideProgress_.update(nowMs);
   bool hAnim = animBodyHeight_.update(nowMs);
-  anim |= hAnim;
-
-  if (!show_ && openProgress_.value() <= 0.002) {
-    closeSurface();
-    return;
-  }
 
   if (hAnim && surface_.isCreated() && !closedByDrag_) {
-    const auto &theme = cfg_.theme();
+    const double elev = DockMetrics::kElevationMargin;
     double curH = targetTotalHeight();
-    int boxY = static_cast<int>(
-        std::floor(surface_.height() - theme.elevationMargin - curH));
-    if (surface_.setInputRect(static_cast<int>(theme.elevationMargin), boxY,
+    int boxY = static_cast<int>(std::floor(surface_.height() - elev - curH));
+    if (surface_.setInputRect(static_cast<int>(elev), boxY,
                               static_cast<int>(std::ceil(kPopupWidth)),
                               static_cast<int>(std::ceil(curH)))) {
-      surface_.commitState();
+      surface_.commit();
     }
   }
 
-  if (anim && surface_.isCreated()) {
-    surface_.requestFrame();
-  }
+  if (hAnim && surface_.isCreated())
+    host_.requestRedraw();
 }
 
 uint64_t FolderPopup::nextWakeupMs(uint64_t nowMs) const {
   uint64_t waitMs = UINT64_MAX;
-  if ((visible_ || show_) &&
-      (openProgress_.running() || dragHideProgress_.running() ||
-       animBodyHeight_.running())) {
+  if ((visible_ || show_) && animBodyHeight_.running() &&
+      surface_.isConfigured() && !surface_.isFramePending()) {
     return 16;
   }
-  if (dirReloadAtMs_ > 0) {
+  if (dirReloadAtMs_ > 0)
     waitMs = std::min(waitMs,
                       dirReloadAtMs_ <= nowMs ? 0 : (dirReloadAtMs_ - nowMs));
-  }
-  if (!statusToast_.empty()) {
+  if (!statusToast_.empty())
     waitMs = std::min(waitMs,
                       toastExpireMs_ <= nowMs ? 0 : (toastExpireMs_ - nowMs));
-  }
   return waitMs;
 }
 
-std::vector<FolderPopup::HeaderBtn> FolderPopup::buildHeaderButtons() const {
-  const auto &theme = cfg_.theme();
-  double boxH = targetTotalHeight();
-  double boxX = theme.elevationMargin;
-  double boxY = (surface_.isCreated() ? surface_.height() : 460) -
-                theme.elevationMargin - boxH;
-  double innerX = boxX + kPopupPadding;
-  double innerY = boxY + kPopupPadding;
-  double innerW = kPopupWidth - kPopupPadding * 2.0;
-
-  std::vector<HeaderBtn> btns;
-  double btnY = innerY + (kHeaderHeight - 28.0) * 0.5;
-
-  // Back button
-  if (!navStack_.empty()) {
-    HeaderBtn back;
-    back.rect = {innerX, btnY, 28.0, 28.0};
-    back.icon = "arrow_back";
-    back.onClick = [this]() {
-      const_cast<FolderPopup *>(this)->navigateBack();
-    };
-    btns.push_back(back);
-  }
-
-  double rightX = innerX + innerW;
-  auto pushRight = [&](const std::string &icon, bool active,
-                       std::function<void()> cb) {
-    rightX -= 28.0;
-    HeaderBtn b;
-    b.rect = {rightX, btnY, 28.0, 28.0};
-    b.icon = icon;
-    b.active = active;
-    b.onClick = std::move(cb);
-    btns.push_back(std::move(b));
-    rightX -= 2.0;
+void FolderPopup::startDragForItem(const FileItem &item) {
+  std::string uri = encodeFileUri(item.path);
+  std::vector<std::pair<std::string, std::string>> payloads = {
+      {"text/uri-list", uri + "\r\n"},
+      {"x-special/gnome-copied-files", "copy\n" + uri},
   };
+  ltk::Image iconImg = item.isImage ? icons_.getImageThumbnail(item.path, 48)
+                                    : icons_.getIcon(item.iconName, 48);
+  std::vector<uint8_t> bytes;
+  int iw = 0, ih = 0, istride = 0;
+  const uint8_t *px = nullptr;
+  if (iconImg && iconImg.copyArgb32Premul(bytes, iw, ih, istride))
+    px = bytes.data();
 
-  const bool curShowHidden = showHidden();
-  const bool curSortByDate = sortByDate();
-  const bool curGridMode = gridMode();
-
-  pushRight("open_in_new", false, [this]() {
-    auto *self = const_cast<FolderPopup *>(this);
-    if (!self->currentPath_.empty())
-      DesktopEntries::execDetached({"xdg-open", self->currentPath_});
-    self->close(WaylandApp::nowMs());
-  });
-  pushRight(curShowHidden ? "visibility" : "visibility_off", curShowHidden,
-            [this]() {
-              auto *self = const_cast<FolderPopup *>(this);
-              uint64_t now = WaylandApp::nowMs();
-              self->cfg_.mutableConfig().folderShowHidden =
-                  !self->cfg_.config().folderShowHidden;
-              self->cfg_.scheduleSave(now);
-              self->loadDirectory();
-              self->animBodyHeight_.animateTo(self->targetBodyHeight(), 180.0,
-                                              EasingType::OutCubic, now);
-              self->surface_.requestFrame();
-            });
-  pushRight(curSortByDate ? "schedule" : "sort_by_alpha", curSortByDate,
-            [this]() {
-              auto *self = const_cast<FolderPopup *>(this);
-              uint64_t now = WaylandApp::nowMs();
-              self->cfg_.mutableConfig().folderSortByDate =
-                  !self->cfg_.config().folderSortByDate;
-              self->cfg_.scheduleSave(now);
-              self->scrollY_ = 0.0;
-              self->loadDirectory();
-              self->surface_.requestFrame();
-            });
-  pushRight(curGridMode ? "view_list" : "grid_view", false, [this]() {
-    auto *self = const_cast<FolderPopup *>(this);
-    uint64_t now = WaylandApp::nowMs();
-    self->cfg_.mutableConfig().folderGridMode =
-        !self->cfg_.config().folderGridMode;
-    self->cfg_.scheduleSave(now);
-    self->scrollY_ = 0.0;
-    self->animBodyHeight_.animateTo(self->targetBodyHeight(), 180.0,
-                                    EasingType::OutCubic, now);
-    self->surface_.requestFrame();
-  });
-
-  return btns;
+  closedByDrag_ = true;
+  if (surface_.clearInputRegion())
+    surface_.commit();
+  wl_.startOutgoingDrag(surface_.wlSurface(), payloads, px, iw, ih, istride);
+  close(lcore::steadyNowMs());
 }
 
-std::vector<FolderPopup::OverlayActionRow>
-FolderPopup::buildOverlayActions() const {
-  const auto &theme = cfg_.theme();
-  double boxH = targetTotalHeight();
-  double boxX = theme.elevationMargin;
-  double boxY = (surface_.isCreated() ? surface_.height() : 460) -
-                theme.elevationMargin - boxH;
-  double bodyX = boxX + kPopupPadding;
-  double bodyY = boxY + kPopupPadding + kHeaderHeight + 1.0;
-  double bodyW = kPopupWidth - kPopupPadding * 2.0;
-  double bodyH = animBodyHeight_.value();
-
-  double cardW = std::min(bodyW - 24.0, 240.0);
-  double cardH = 32.0 + 5 * 32.0 + 7.0 + 14.0;
-  double cardX = bodyX + (bodyW - cardW) * 0.5;
-  double cardY = bodyY + (bodyH - cardH) * 0.5;
-
-  std::vector<OverlayActionRow> rows;
-  double y = cardY + 7.0 + 28.0; // after title header
-  double rowX = cardX + 7.0;
-  double rowW = cardW - 14.0;
-
-  auto add = [&](const std::string &icon, const std::string &label, bool dest,
-                 std::function<void()> cb) {
-    OverlayActionRow r;
-    r.rect = {rowX, y, rowW, 32.0};
-    r.icon = icon;
-    r.label = label;
-    r.destructive = dest;
-    r.onClick = std::move(cb);
-    rows.push_back(std::move(r));
-    y += 34.0;
-  };
-
-  std::string p = actionTarget_.path;
-  add(actionTarget_.isDir ? "folder_open" : "open_in_new",
-      actionTarget_.isDir ? "Open folder" : "Open", false, [this, p]() {
-        auto *self = const_cast<FolderPopup *>(this);
-        DesktopEntries::execDetached({"xdg-open", p});
-        self->close(WaylandApp::nowMs());
-      });
-  add("folder_open", "Show in folder", false, [this, p]() {
-    auto *self = const_cast<FolderPopup *>(this);
+void FolderPopup::handleOverlayAction(int actionIdx) {
+  uint64_t now = lcore::steadyNowMs();
+  const std::string p = actionTarget_.path;
+  if (actionIdx == 0) {
+    DesktopEntries::execDetached({"xdg-open", p});
+    close(now);
+  } else if (actionIdx == 1) {
     std::string uri = encodeFileUri(p);
     std::string parent = fs::path(p).parent_path().string();
     if (parent.empty())
@@ -723,579 +622,726 @@ FolderPopup::buildOverlayActions() const {
          "array:string:\"$1\" string:\"\" "
          ">/dev/null 2>&1 || xdg-open \"$2\"",
          "sh", uri, parent});
-    self->close(WaylandApp::nowMs());
-  });
-  add("file_copy", "Copy file", false, [this, p]() {
-    auto *self = const_cast<FolderPopup *>(this);
-    std::string uri = encodeFileUri(p);
-    lcore::setClipboardMime("text/uri-list", uri + "\n");
-    self->hasActionTarget_ = false;
-    self->showToast("File copied", WaylandApp::nowMs());
-  });
-  add("content_copy", "Copy path", false, [this, p]() {
-    auto *self = const_cast<FolderPopup *>(this);
-    lcore::setClipboardText(p);
-    self->hasActionTarget_ = false;
-    self->showToast("Path copied", WaylandApp::nowMs());
-  });
-  y += 5.0; // divider
-  add("delete", "Move to trash", true, [this, p]() {
-    auto *self = const_cast<FolderPopup *>(this);
-    DesktopEntries::execDetached({"gio", "trash", p});
-    self->hasActionTarget_ = false;
-    self->showToast("Moved to trash", WaylandApp::nowMs());
-  });
-
-  return rows;
-}
-
-void FolderPopup::render(cairo_t *cr, int w, int h) {
-  double eff = openProgress_.value() * dragHideProgress_.value();
-  if (eff <= 0.002)
-    return;
-
-  const auto &theme = cfg_.theme();
-  double boxW = kPopupWidth;
-  double boxH = targetTotalHeight();
-  double boxX = theme.elevationMargin;
-  double boxY = h - theme.elevationMargin - boxH;
-
-  double scaleX = 0.90 + 0.10 * eff;
-  double scaleY = 0.88 + 0.12 * eff;
-  double slideY = (1.0 - eff) * 18.0;
-
-  double paintAlpha = std::min(1.0, eff * 2.2);
-  bool useGroup = (paintAlpha < 0.999);
-  if (useGroup)
-    cairo_push_group(cr);
-  cairo_save(cr);
-
-  double origX = boxX + boxW * 0.5;
-  double origY = boxY + boxH;
-  cairo_translate(cr, origX, origY + slideY);
-  cairo_scale(cr, scaleX, scaleY);
-  cairo_translate(cr, -origX, -origY);
-
-  if (eff > 0.05 && !animBodyHeight_.running() && w > 0 && h > 0) {
-    if (!chromeCache_ || chromeW_ != w || chromeH_ != h ||
-        std::abs(chromeBoxH_ - boxH) > 0.25) {
-      invalidateChromeCache();
-      chromeCache_ = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-      cairo_t *ccr = cairo_create(chromeCache_);
-      cairo_set_operator(ccr, CAIRO_OPERATOR_CLEAR);
-      cairo_paint(ccr);
-      cairo_set_operator(ccr, CAIRO_OPERATOR_OVER);
-      ldock::ui::drawSoftShadow(ccr, boxX, boxY, boxW, boxH, theme.windowRounding,
-                     theme.colors.colShadow, 8.0, 2.0);
-      ldock::ui::drawRoundedRect(ccr, boxX, boxY, boxW, boxH, theme.windowRounding,
-                      theme.colors.colLayer0, theme.colors.colLayer0Border,
-                      1.0);
-      cairo_destroy(ccr);
-      chromeW_ = w;
-      chromeH_ = h;
-      chromeBoxH_ = boxH;
-    }
-    cairo_set_source_surface(cr, chromeCache_, 0.0, 0.0);
-    cairo_paint(cr);
-  } else {
-    if (eff > 0.05) {
-      ldock::ui::drawSoftShadow(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
-                     theme.colors.colShadow, 8.0, 2.0);
-    }
-    ldock::ui::drawRoundedRect(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
-                    theme.colors.colLayer0, theme.colors.colLayer0Border, 1.0);
-  }
-
-  if (dndHoverOverPopup_) {
-    ldock::ui::drawRoundedRect(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
-                    Color::transparentize(theme.colors.colPrimary, 0.92),
-                    theme.colors.colPrimary, 2.0);
-  }
-
-  cairo_save(cr);
-  roundedRectPath(cr, boxX + 1, boxY + 1, boxW - 2, boxH - 2,
-                  theme.windowRounding - 1);
-  cairo_clip(cr);
-
-  // Header
-  double innerX = boxX + kPopupPadding;
-  double innerY = boxY + kPopupPadding;
-  double innerW = boxW - kPopupPadding * 2.0;
-
-  double titleStartX = innerX + (!navStack_.empty() ? 32.0 : 4.0);
-  std::string hdrIcon = taskbar_.folderIconName(currentPath_);
-  if (auto *surf = icons_.getIconSurface(hdrIcon, 20)) {
-    drawSurfaceScaled(cr, surf, titleStartX,
-                      innerY + (kHeaderHeight - 20.0) * 0.5, 20.0, 20.0);
-  } else {
-    ldock::ui::drawMaterialSymbol(cr, "folder", 20.0, theme.colors.colPrimary,
-                       titleStartX + 10.0, innerY + kHeaderHeight * 0.5, true);
-  }
-
-  auto hdrBtns = buildHeaderButtons();
-  double rightBtnsMinX = innerX + innerW - 4 * 30.0;
-  double titleX = titleStartX + 26.0;
-  double titleW = std::max(20.0, rightBtnsMinX - titleX - 4.0);
-  drawText(cr, TaskbarApps::folderNameForPath(currentPath_), theme.fontMain,
-           theme.fontSmall, theme.colors.colOnLayer0, titleX, innerY, titleW,
-           kHeaderHeight, TextAlign::Left, true, 600);
-
-  for (size_t i = 0; i < hdrBtns.size(); ++i) {
-    const auto &b = hdrBtns[i];
-    bool hov = (static_cast<int>(i) == hoveredHeaderBtn_);
-    if (b.active) {
-      ldock::ui::drawRoundedRect(cr, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 14.0,
-                      Color::transparentize(theme.colors.colPrimary, 0.85));
-    } else if (hov) {
-      ldock::ui::drawRoundedRect(cr, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 14.0,
-                      Color::transparentize(theme.colors.colOnLayer0, 0.90));
-    }
-    ldock::ui::drawMaterialSymbol(cr, b.icon, 17.0,
-                       b.active ? theme.colors.colPrimary
-                                : theme.colors.colOnLayer0,
-                       b.rect.x + b.rect.w * 0.5, b.rect.y + b.rect.h * 0.5);
-  }
-
-  // Header divider
-  double divY = innerY + kHeaderHeight;
-  ldock::ui::setColor(cr, Color::transparentize(theme.colors.colSubtext, 0.82));
-  cairo_set_line_width(cr, 1.0);
-  cairo_move_to(cr, innerX, divY);
-  cairo_line_to(cr, innerX + innerW, divY);
-  cairo_stroke(cr);
-
-  // Body clip
-  double bodyX = innerX;
-  double bodyY = divY + 1.0;
-  double bodyW = innerW;
-  double bodyH = animBodyHeight_.value();
-
-  cairo_save(cr);
-  cairo_rectangle(cr, bodyX, bodyY, bodyW, bodyH);
-  cairo_clip(cr);
-
-  if (items_.empty()) {
-    ldock::ui::drawMaterialSymbol(cr, "folder_open", 34.0,
-                       Color::transparentize(theme.colors.colSubtext, 0.35),
-                       bodyX + bodyW * 0.5, bodyY + bodyH * 0.5 - 12.0);
-    drawText(cr, "Folder is empty", theme.fontMain, theme.fontSmall,
-             theme.colors.colSubtext, bodyX, bodyY + bodyH * 0.5 + 10.0, bodyW,
-             20.0, TextAlign::Center);
-  } else if (gridMode()) {
-    double cellW = std::floor((bodyW - 12.0) / 3.0);
-    double cellH = 96.0;
-    int firstRow =
-        std::max(0, static_cast<int>(std::floor((scrollY_ - 4.0) / cellH)));
-    size_t startIdx = static_cast<size_t>(firstRow) * 3;
-    for (size_t i = startIdx; i < items_.size(); ++i) {
-      int col = static_cast<int>(i % 3);
-      int row = static_cast<int>(i / 3);
-      double cx = bodyX + 4.0 + col * cellW;
-      double cy = bodyY + 4.0 + row * cellH - scrollY_;
-      if (cy > bodyY + bodyH)
-        break;
-      if (cy + cellH < bodyY)
-        continue;
-
-      const auto &it = items_[i];
-      bool hov = (!hasActionTarget_ && static_cast<int>(i) == hoveredItemIdx_);
-      if (hov) {
-        ldock::ui::drawRoundedRect(cr, cx + 3.0, cy + 3.0, cellW - 6.0, cellH - 6.0,
-                        theme.roundingSmall,
-                        Color::transparentize(theme.colors.colOnLayer0, 0.90));
-      }
-
-      double iconX = cx + (cellW - 46.0) * 0.5;
-      double iconY = cy + 8.0;
-      if (it.isImage) {
-        if (auto *thumb = icons_.getImageThumbnail(it.path, 56, true)) {
-          drawSurfaceScaled(cr, thumb, iconX, iconY, 46.0, 46.0, 8.0);
-        } else if (auto *ic = icons_.getIconSurface("image-x-generic", 44)) {
-          drawSurfaceScaled(cr, ic, iconX + 1.0, iconY + 1.0, 44.0, 44.0);
-        } else {
-          ldock::ui::drawRoundedRect(
-              cr, iconX, iconY, 46.0, 46.0, 8.0,
-              Color::transparentize(theme.colors.colOnLayer0, 0.94));
-          ldock::ui::drawMaterialSymbol(cr, "image", 24.0, theme.colors.colSubtext,
-                             iconX + 23.0, iconY + 23.0);
-        }
-      } else {
-        if (auto *ic = icons_.getIconSurface(it.iconName, 44)) {
-          drawSurfaceScaled(cr, ic, iconX + 1.0, iconY + 1.0, 44.0, 44.0);
-        } else {
-          ldock::ui::drawMaterialSymbol(cr, it.isDir ? "folder" : "draft", 38.0,
-                             it.isDir ? theme.colors.colPrimary
-                                      : theme.colors.colSubtext,
-                             iconX + 23.0, iconY + 23.0, it.isDir);
-        }
-      }
-
-      if (it.isDir && hov) {
-        ldock::ui::drawRoundedRect(cr, iconX + 30.0, iconY + 30.0, 16.0, 16.0, 8.0,
-                        theme.colors.colLayer2, theme.colors.colLayer0Border,
-                        1.0);
-        ldock::ui::drawMaterialSymbol(cr, "chevron_right", 12.0, theme.colors.colOnLayer0,
-                           iconX + 38.0, iconY + 38.0);
-      }
-
-      drawText(cr, it.name, theme.fontMain, theme.fontSmaller,
-               theme.colors.colOnLayer0, cx + 6.0, iconY + 50.0, cellW - 12.0,
-               32.0, TextAlign::Center, false, 450, 2, true);
-    }
-  } else {
-    double rowW = bodyW - 12.0;
-    double rowH = 42.0;
-    size_t startIdx = static_cast<size_t>(
-        std::max(0, static_cast<int>(std::floor((scrollY_ - 4.0) / 44.0))));
-    for (size_t i = startIdx; i < items_.size(); ++i) {
-      double rx = bodyX + 4.0;
-      double ry = bodyY + 4.0 + i * 44.0 - scrollY_;
-      if (ry > bodyY + bodyH)
-        break;
-      if (ry + rowH < bodyY)
-        continue;
-
-      const auto &it = items_[i];
-      bool hov = (!hasActionTarget_ && static_cast<int>(i) == hoveredItemIdx_);
-      if (hov) {
-        ldock::ui::drawRoundedRect(cr, rx, ry, rowW, rowH, theme.roundingSmall,
-                        Color::transparentize(theme.colors.colOnLayer0, 0.90));
-      }
-
-      double ix = rx + 8.0;
-      double iy = ry + (rowH - 28.0) * 0.5;
-      if (it.isImage) {
-        if (auto *thumb = icons_.getImageThumbnail(it.path, 32, true)) {
-          drawSurfaceScaled(cr, thumb, ix, iy, 28.0, 28.0, 5.0);
-        } else if (auto *ic = icons_.getIconSurface("image-x-generic", 26)) {
-          drawSurfaceScaled(cr, ic, ix + 1.0, iy + 1.0, 26.0, 26.0);
-        } else {
-          ldock::ui::drawMaterialSymbol(cr, "image", 20.0, theme.colors.colSubtext,
-                             ix + 14.0, iy + 14.0);
-        }
-      } else if (auto *ic = icons_.getIconSurface(it.iconName, 26)) {
-        drawSurfaceScaled(cr, ic, ix + 1.0, iy + 1.0, 26.0, 26.0);
-      } else {
-        ldock::ui::drawMaterialSymbol(cr, it.isDir ? "folder" : "draft", 22.0,
-                           it.isDir ? theme.colors.colPrimary
-                                    : theme.colors.colSubtext,
-                           ix + 14.0, iy + 14.0, it.isDir);
-      }
-
-      double rightPad = it.isDir ? 26.0 : 62.0;
-      drawText(cr, it.name, theme.fontMain, theme.fontSmall,
-               theme.colors.colOnLayer0, ix + 38.0, ry,
-               std::max(20.0, rowW - 46.0 - rightPad), rowH, TextAlign::Left,
-               true);
-
-      if (it.isDir) {
-        ldock::ui::drawMaterialSymbol(cr, "chevron_right", 18.0, theme.colors.colSubtext,
-                           rx + rowW - 14.0, ry + rowH * 0.5);
-      } else {
-        drawText(cr, it.sizeText, theme.fontMain, theme.fontSmallest,
-                 theme.colors.colSubtext, rx + rowW - 64.0, ry, 56.0, rowH,
-                 TextAlign::Right);
-      }
-    }
-  }
-
-  // Scrollbar
-  double mScroll = maxScroll();
-  if (mScroll > 1.0) {
-    double contentH = bodyH + mScroll;
-    double barH = std::max(24.0, (bodyH / contentH) * (bodyH - 8.0));
-    double barY = bodyY + 4.0 + (scrollY_ / mScroll) * (bodyH - 8.0 - barH);
-    ldock::ui::drawRoundedRect(cr, bodyX + bodyW - 5.0, barY, 3.0, barH, 1.5,
-                    Color::transparentize(theme.colors.colOnLayer0, 0.72));
-  }
-
-  // Inline right-click file action overlay
-  if (hasActionTarget_) {
-    ldock::ui::drawRoundedRect(cr, bodyX, bodyY, bodyW, bodyH, 0.0,
-                    Color::transparentize(theme.colors.colLayer0, 0.15));
-    auto rows = buildOverlayActions();
-    double cardW = std::min(bodyW - 24.0, 240.0);
-    double cardH = 32.0 + 5 * 32.0 + 7.0 + 14.0;
-    double cardX = bodyX + (bodyW - cardW) * 0.5;
-    double cardY = bodyY + (bodyH - cardH) * 0.5;
-    ldock::ui::drawRoundedRect(cr, cardX, cardY, cardW, cardH, theme.roundingNormal,
-                    theme.colors.colLayer1, theme.colors.colLayer0Border, 1.0);
-
-    drawText(cr, actionTarget_.name, theme.fontMain, theme.fontSmall,
-             theme.colors.colOnLayer0, cardX + 15.0, cardY + 7.0, cardW - 80.0,
-             24.0, TextAlign::Left, true, 600);
-    if (!actionTarget_.isDir) {
-      drawText(cr, actionTarget_.sizeText, theme.fontMain, theme.fontSmallest,
-               theme.colors.colSubtext, cardX + cardW - 65.0, cardY + 7.0, 50.0,
-               24.0, TextAlign::Right);
-    }
-
-    for (size_t i = 0; i < rows.size(); ++i) {
-      const auto &r = rows[i];
-      if (static_cast<int>(i) == hoveredOverlayIdx_) {
-        Color hc = r.destructive
-                       ? Color::transparentize(theme.m3.m3error, 0.85)
-                       : Color::transparentize(theme.colors.colOnLayer0, 0.90);
-        ldock::ui::drawRoundedRect(cr, r.rect.x, r.rect.y, r.rect.w, r.rect.h,
-                        theme.roundingVerySmall, hc);
-      }
-      Color fg = r.destructive ? theme.m3.m3error : theme.colors.colOnLayer0;
-      ldock::ui::drawMaterialSymbol(cr, r.icon, 17.0, fg, r.rect.x + 16.5,
-                         r.rect.y + r.rect.h * 0.5);
-      drawText(cr, r.label, theme.fontMain, theme.fontSmall, fg,
-               r.rect.x + 33.0, r.rect.y, r.rect.w - 41.0, r.rect.h,
-               TextAlign::Left);
-    }
-  }
-
-  // Toast feedback
-  if (!statusToast_.empty()) {
-    Vec2 tw = measureText(cr, statusToast_, theme.fontMain, theme.fontSmaller);
-    double pillW = tw.x + 20.0;
-    double pillH = 28.0;
-    double pillX = bodyX + (bodyW - pillW) * 0.5;
-    double pillY = bodyY + bodyH - pillH - 8.0;
-    ldock::ui::drawRoundedRect(cr, pillX, pillY, pillW, pillH, 14.0,
-                    theme.colors.colLayer2, theme.colors.colLayer0Border, 1.0);
-    drawText(cr, statusToast_, theme.fontMain, theme.fontSmaller,
-             theme.colors.colOnLayer0, pillX, pillY, pillW, pillH,
-             TextAlign::Center);
-  }
-
-  cairo_restore(cr); // body clip
-  cairo_restore(cr); // box clip
-  cairo_restore(cr); // transform
-
-  if (useGroup) {
-    cairo_pop_group_to_source(cr);
-    cairo_paint_with_alpha(cr, paintAlpha);
-  }
-}
-
-void FolderPopup::handleMotion(double x, double y) {
-  const auto &theme = cfg_.theme();
-  double boxH = targetTotalHeight();
-  double boxX = theme.elevationMargin;
-  double boxY = (surface_.isCreated() ? surface_.height() : 460) -
-                theme.elevationMargin - boxH;
-  double bodyX = boxX + kPopupPadding;
-  double bodyY = boxY + kPopupPadding + kHeaderHeight + 1.0;
-  double bodyW = kPopupWidth - kPopupPadding * 2.0;
-  double bodyH = animBodyHeight_.value();
-
-  // Check outgoing drag start
-  if (pointerPressed_ && pressedItemIdx_ >= 0 && !dragStarted_ &&
-      !hasActionTarget_) {
-    if (std::hypot(x - pressX_, y - pressY_) > 7.0 &&
-        pressedItemIdx_ < static_cast<int>(items_.size())) {
-      dragStarted_ = true;
-      pointerPressed_ = false;
-      const auto &it = items_[pressedItemIdx_];
-      std::string uri = encodeFileUri(it.path);
-      std::string uriList = uri + "\r\n";
-      std::string gnomeFiles = "copy\n" + uri;
-      cairo_surface_t *iconSurf = it.isImage
-                                      ? icons_.getImageThumbnail(it.path, 48)
-                                      : icons_.getIconSurface(it.iconName, 48);
-
-      closedByDrag_ = true;
-      dragHideProgress_.animateTo(0.0, 150.0, EasingType::InQuad,
-                                  WaylandApp::nowMs());
-      if (surface_.setEmptyInputRegion()) {
-        surface_.commitState();
-      }
-      wl_.startOutgoingDrag(surface_.surface(), uriList, gnomeFiles, iconSurf);
-      close(WaylandApp::nowMs());
-      return;
-    }
-  }
-
-  if (hasActionTarget_) {
-    auto rows = buildOverlayActions();
-    int nextOv = -1;
-    for (size_t i = 0; i < rows.size(); ++i) {
-      if (rows[i].rect.contains(x, y)) {
-        nextOv = static_cast<int>(i);
-        break;
-      }
-    }
-    if (nextOv != hoveredOverlayIdx_) {
-      hoveredOverlayIdx_ = nextOv;
-      wl_.setCursor(nextOv >= 0 ? CursorKind::Pointer : CursorKind::Default);
-      surface_.requestFrame();
-    }
-    return;
-  }
-
-  auto hdrBtns = buildHeaderButtons();
-  int nextHdr = -1;
-  for (size_t i = 0; i < hdrBtns.size(); ++i) {
-    if (hdrBtns[i].rect.contains(x, y)) {
-      nextHdr = static_cast<int>(i);
-      break;
-    }
-  }
-
-  int nextItem = -1;
-  if (x >= bodyX && x <= bodyX + bodyW && y >= bodyY && y <= bodyY + bodyH) {
-    if (gridMode()) {
-      double cellW = std::floor((bodyW - 12.0) / 3.0);
-      double cellH = 96.0;
-      int col = static_cast<int>((x - (bodyX + 4.0)) / cellW);
-      int row = static_cast<int>((y - (bodyY + 4.0) + scrollY_) / cellH);
-      if (col >= 0 && col < 3 && row >= 0) {
-        int idx = row * 3 + col;
-        if (idx >= 0 && idx < static_cast<int>(items_.size()))
-          nextItem = idx;
-      }
-    } else {
-      double relY = y - (bodyY + 4.0) + scrollY_;
-      int idx = static_cast<int>(relY / 44.0);
-      if (relY >= 0 && (relY - idx * 44.0) <= 42.0 && idx >= 0 &&
-          idx < static_cast<int>(items_.size())) {
-        nextItem = idx;
-      }
-    }
-  }
-
-  if (nextHdr != hoveredHeaderBtn_ || nextItem != hoveredItemIdx_) {
-    hoveredHeaderBtn_ = nextHdr;
-    hoveredItemIdx_ = nextItem;
-    wl_.setCursor((nextHdr >= 0 || nextItem >= 0) ? CursorKind::Pointer
-                                                  : CursorKind::Default);
-    surface_.requestFrame();
-  }
-}
-
-void FolderPopup::handleButton(uint32_t button, bool pressed, double x,
-                               double y) {
-  handleMotion(x, y);
-  if (pressed) {
-    pointerPressed_ = true;
-    pressX_ = x;
-    pressY_ = y;
-    dragStarted_ = false;
-    pressedItemIdx_ = (button == BTN_LEFT) ? hoveredItemIdx_ : -1;
-    return;
-  }
-
-  pointerPressed_ = false;
-  if (dragStarted_) {
-    dragStarted_ = false;
-    return;
-  }
-
-  if (hasActionTarget_) {
-    auto rows = buildOverlayActions();
-    for (const auto &r : rows) {
-      if (r.rect.contains(x, y)) {
-        if (r.onClick)
-          r.onClick();
-        return;
-      }
-    }
+    close(now);
+  } else if (actionIdx == 2) {
+    lcore::setClipboardMime("text/uri-list", encodeFileUri(p) + "\n");
     hasActionTarget_ = false;
-    surface_.requestFrame();
-    return;
-  }
-
-  if (button == BTN_LEFT && hoveredHeaderBtn_ >= 0) {
-    auto hdrBtns = buildHeaderButtons();
-    if (hoveredHeaderBtn_ < static_cast<int>(hdrBtns.size()) &&
-        hdrBtns[hoveredHeaderBtn_].onClick) {
-      hdrBtns[hoveredHeaderBtn_].onClick();
-    }
-    return;
-  }
-
-  if (hoveredItemIdx_ >= 0 &&
-      hoveredItemIdx_ < static_cast<int>(items_.size())) {
-    const auto &it = items_[hoveredItemIdx_];
-    if (button == BTN_RIGHT) {
-      openActionOverlay(it);
-    } else if (button == BTN_MIDDLE) {
-      DesktopEntries::execDetached({"xdg-open", it.path});
-      close(WaylandApp::nowMs());
-    } else if (button == BTN_LEFT) {
-      if (it.isDir) {
-        navigateInto(it.path);
-      } else {
-        DesktopEntries::execDetached({"xdg-open", it.path});
-        close(WaylandApp::nowMs());
-      }
-    }
+    showToast("File copied", now);
+  } else if (actionIdx == 3) {
+    lcore::setClipboardText(p);
+    hasActionTarget_ = false;
+    showToast("Path copied", now);
+  } else if (actionIdx == 4) {
+    DesktopEntries::execDetached({"gio", "trash", p});
+    hasActionTarget_ = false;
+    showToast("Moved to trash", now);
   }
 }
 
-void FolderPopup::openActionOverlay(const FileItem &item) {
-  actionTarget_ = item;
-  hasActionTarget_ = true;
-  hoveredOverlayIdx_ = -1;
-  surface_.requestFrame();
-}
-
-void FolderPopup::handleAxis(double /*dx*/, double dy) {
-  if (hasActionTarget_)
+void FolderPopup::buildDeclarativePopup(
+    ltk::UiContext &ui, const std::string &folderTitle,
+    const std::vector<FileItem> &items, IconTheme &icons, bool gridMode,
+    bool sortByDate, bool showHidden, bool canGoBack, double bodyHeight,
+    double effProgress, bool dndHover, const std::string &toast,
+    bool hasActionOverlay, const FileItem &actionTarget,
+    std::function<void()> onBack, std::function<void()> onToggleGrid,
+    std::function<void()> onToggleSort, std::function<void()> onToggleHidden,
+    std::function<void()> onOpenFolder,
+    std::function<void(const FileItem &)> onItemClick,
+    std::function<void(const FileItem &)> onItemRightClick,
+    std::function<void(const FileItem &, ltk::Vec2 delta, int phase)> onItemDrag,
+    std::function<void()> onDismissOverlay,
+    std::function<void(int actionIdx)> onOverlayAction,
+    std::function<void(const FileItem &, ltk::WidgetId)> onRecordItemId,
+    std::function<void(ltk::WidgetId)> onRecordScrollId) {
+  if (effProgress <= 0.002)
     return;
-  double ms = maxScroll();
-  if (ms <= 0.0)
+
+  const auto &theme = ui.theme();
+  const double elev = DockMetrics::kElevationMargin;
+  const double paintAlpha = std::min(1.0, effProgress * 2.2);
+  const double scaleX = 0.90 + 0.10 * effProgress;
+  const double scaleY = 0.88 + 0.12 * effProgress;
+  const double slideY = (1.0 - effProgress) * 18.0;
+
+  ui.box({.width = ltk::SizeSpec::Fill(),
+          .height = ltk::SizeSpec::Fill(),
+          .padding = ltk::Insets::all(elev),
+          .align = ltk::Align::Center,
+          .justify = ltk::Justify::End},
+         [&]() {
+           ui.column(
+               {.id = "folder_card",
+                .width = ltk::SizeSpec::Fixed(kPopupWidth),
+                .padding = ltk::Insets::all(kPopupPadding),
+                .gap = 0.0,
+                .radius = ltk::CornerRadii::all(DockMetrics::kWindowRounding),
+                .bg = theme.layer0,
+                .border = {dndHover ? 1.5 : 1.0,
+                           dndHover ? theme.primary : theme.layer0Border},
+                .shadow = {8.0, 2.0, theme.shadowSoft},
+                .opacity = paintAlpha,
+                .transform = {.translate = {0.0, slideY},
+                              .scaleX = scaleX,
+                              .scaleY = scaleY},
+                .clip = true},
+               [&]() {
+                 // Header toolbar
+                 ui.row({.id = "folder_hdr",
+                         .width = ltk::SizeSpec::Fill(),
+                         .height = ltk::SizeSpec::Fixed(kHeaderHeight),
+                         .padding = ltk::Insets::xy(4.0, 0.0),
+                         .gap = 2.0,
+                         .align = ltk::Align::Center},
+                        [&]() {
+                          if (canGoBack) {
+                            auto backResp = ui.iconButton(
+                                {.id = "btn_back",
+                                 .icon = "arrow_back",
+                                 .variant = ltk::IconButtonVariant::Standard,
+                                 .size = 28.0,
+                                 .iconSize = 18.0});
+                            if (backResp.clicked && onBack)
+                              onBack();
+                          }
+
+                          ui.column({.width = ltk::SizeSpec::Weight(1.0),
+                                     .padding = ltk::Insets::xy(4.0, 0.0),
+                                     .gap = 1.0,
+                                     .justify = ltk::Justify::Center},
+                                    [&]() {
+                                      ui.text(folderTitle,
+                                              {.sizePx = theme.fontSmall,
+                                               .weight = 600,
+                                               .family = theme.fontMain,
+                                               .color = theme.onLayer0,
+                                               .ellipsize = true});
+                                      std::string countText =
+                                          std::to_string(items.size()) +
+                                          (items.size() == 1 ? " item"
+                                                             : " items");
+                                      ui.text(countText,
+                                              {.sizePx = theme.fontSmallest,
+                                               .weight = 450,
+                                               .family = theme.fontMain,
+                                               .color = theme.subtext});
+                                    });
+
+                          auto gridResp = ui.iconButton(
+                              {.id = "btn_grid",
+                               .icon = gridMode ? "view_list" : "grid_view",
+                               .variant = ltk::IconButtonVariant::Standard,
+                               .size = 28.0,
+                               .iconSize = 17.0});
+                          if (gridResp.clicked && onToggleGrid)
+                            onToggleGrid();
+
+                          auto sortResp = ui.iconButton(
+                              {.id = "btn_sort",
+                               .icon = sortByDate ? "schedule" : "sort_by_alpha",
+                               .variant = sortByDate
+                                              ? ltk::IconButtonVariant::Tonal
+                                              : ltk::IconButtonVariant::Standard,
+                               .size = 28.0,
+                               .iconSize = 17.0,
+                               .selected = sortByDate});
+                          if (sortResp.clicked && onToggleSort)
+                            onToggleSort();
+
+                          auto hidResp = ui.iconButton(
+                              {.id = "btn_hidden",
+                               .icon = showHidden ? "visibility"
+                                                  : "visibility_off",
+                               .variant = showHidden
+                                              ? ltk::IconButtonVariant::Tonal
+                                              : ltk::IconButtonVariant::Standard,
+                               .size = 28.0,
+                               .iconSize = 17.0,
+                               .selected = showHidden});
+                          if (hidResp.clicked && onToggleHidden)
+                            onToggleHidden();
+
+                          auto openResp = ui.iconButton(
+                              {.id = "btn_open_ext",
+                               .icon = "open_in_new",
+                               .variant = ltk::IconButtonVariant::Standard,
+                               .size = 28.0,
+                               .iconSize = 17.0});
+                          if (openResp.clicked && onOpenFolder)
+                            onOpenFolder();
+                        });
+
+                 ui.divider({.thickness = 1.0,
+                             .color = Color::transparentize(
+                                 theme.outlineVariant, 0.35)});
+
+                 // Body stack (scroll area + optional overlay + toast)
+                 ui.stack(
+                     {.id = "folder_body",
+                      .width = ltk::SizeSpec::Fill(),
+                      .height = ltk::SizeSpec::Fixed(bodyHeight),
+                      .align = ltk::Align::Center,
+                      .justify = ltk::Justify::Center,
+                      .clip = true},
+                     [&]() {
+                       auto scrollResp = ui.scrollArea(
+                           {.id = "folder_scroll",
+                            .width = ltk::SizeSpec::Fill(),
+                            .height = ltk::SizeSpec::Fill(),
+                            .padding = ltk::Insets::all(4.0)},
+                           [&]() {
+                             if (items.empty()) {
+                               ui.column({.width = ltk::SizeSpec::Fill(),
+                                          .height = ltk::SizeSpec::Fixed(
+                                              std::max(80.0, bodyHeight - 16.0)),
+                                          .gap = 6.0,
+                                          .align = ltk::Align::Center,
+                                          .justify = ltk::Justify::Center},
+                                         [&]() {
+                                           ui.icon("folder_open",
+                                                   {.sizePx = 34.0,
+                                                    .color = theme.subtext,
+                                                    .family = theme.fontIcon});
+                                           ui.text("Empty folder",
+                                                   {.sizePx = theme.fontSmall,
+                                                    .family = theme.fontMain,
+                                                    .color = theme.subtext});
+                                         });
+                               return;
+                             }
+
+                             auto drawItemVisual = [&](const FileItem &it,
+                                                       double boxSz,
+                                                       double iconSz,
+                                                       double thumbR) {
+                               if (it.isImage) {
+                                 ltk::Image thumb = icons.getImageThumbnail(
+                                     it.path, static_cast<int>(boxSz) + 8, true);
+                                 if (thumb) {
+                                   ui.image(thumb, boxSz, boxSz,
+                                            ltk::ImageFit::Cover,
+                                            ltk::CornerRadii::all(thumbR));
+                                   return;
+                                 }
+                                 ltk::Image ph = icons.getIcon(
+                                     "image-x-generic", static_cast<int>(iconSz));
+                                 if (ph) {
+                                   ui.image(ph, iconSz, iconSz,
+                                            ltk::ImageFit::Contain);
+                                 } else {
+                                   ui.icon("image",
+                                           {.sizePx = iconSz * 0.65,
+                                            .color = theme.subtext,
+                                            .family = theme.fontIcon});
+                                 }
+                                 return;
+                               }
+                               ltk::Image ic = icons.getIcon(
+                                   it.iconName, static_cast<int>(iconSz));
+                               if (ic) {
+                                 ui.image(ic, iconSz, iconSz,
+                                          ltk::ImageFit::Contain);
+                               } else {
+                                 ui.icon(it.isDir ? "folder" : "draft",
+                                         {.sizePx = iconSz * 0.85,
+                                          .color = it.isDir ? theme.primary
+                                                            : theme.subtext,
+                                          .fill = it.isDir ? 1.0 : 0.0,
+                                          .family = theme.fontIcon});
+                               }
+                             };
+
+                             if (gridMode) {
+                               ui.grid({.id = "folder_grid",
+                                        .width = ltk::SizeSpec::Fill(),
+                                        .columns = 3,
+                                        .gapX = 4.0,
+                                        .gapY = 4.0},
+                                       [&]() {
+                                         for (const auto &it : items) {
+                                           auto scope = ui.idScope(it.path);
+                                           bool &hov =
+                                               ui.state<bool>("hov", false);
+                                           Color bg = ui.animateColor(
+                                               "bg",
+                                               (!hasActionOverlay && hov)
+                                                   ? Color::transparentize(
+                                                         theme.onLayer0, 0.90)
+                                                   : Color::transparent());
+
+                                           ltk::InteractOpts interact;
+                                           interact.enabled = !hasActionOverlay;
+                                           interact.captureDrag = true;
+                                           interact.cursor =
+                                               ltk::Cursor::Pointer;
+                                           interact.onHover = [&hov](bool h) {
+                                             hov = h;
+                                           };
+                                           interact.onClick =
+                                               [it, onItemClick]() {
+                                                 if (onItemClick)
+                                                   onItemClick(it);
+                                               };
+                                           interact.onRightClick =
+                                               [it, onItemRightClick](ltk::Vec2) {
+                                                 if (onItemRightClick)
+                                                   onItemRightClick(it);
+                                               };
+                                           interact.onDrag =
+                                               [it, onItemDrag](ltk::Vec2 d,
+                                                                ltk::Vec2,
+                                                                int phase) {
+                                                 if (onItemDrag)
+                                                   onItemDrag(it, d, phase);
+                                               };
+
+                                           auto cell = ui.column(
+                                               {.id = "cell",
+                                                .width = ltk::SizeSpec::Fill(),
+                                                .height =
+                                                    ltk::SizeSpec::Fixed(92.0),
+                                                .padding =
+                                                    ltk::Insets::xy(4.0, 6.0),
+                                                .gap = 4.0,
+                                                .align = ltk::Align::Center,
+                                                .radius = ltk::CornerRadii::all(
+                                                    theme.radiusSm),
+                                                .bg = bg,
+                                                .interact = std::move(interact)},
+                                               [&]() {
+                                                 ui.stack(
+                                                     {.width = 46.0,
+                                                      .height = 46.0,
+                                                      .align =
+                                                          ltk::Align::Center,
+                                                      .justify =
+                                                          ltk::Justify::Center},
+                                                     [&]() {
+                                                       drawItemVisual(it, 46.0,
+                                                                      44.0,
+                                                                      8.0);
+                                                       if (it.isDir && hov &&
+                                                           !hasActionOverlay) {
+                                                         ui.box(
+                                                             {.width = 16.0,
+                                                              .height = 16.0,
+                                                              .align =
+                                                                  ltk::Align::
+                                                                      Center,
+                                                              .justify = ltk::
+                                                                  Justify::
+                                                                      Center,
+                                                              .radius = ltk::
+                                                                  CornerRadii::
+                                                                      pill(),
+                                                              .bg =
+                                                                  theme.layer2,
+                                                              .border =
+                                                                  {1.0,
+                                                                   theme
+                                                                       .layer0Border},
+                                                              .offset = {15.0,
+                                                                         15.0}},
+                                                             [&]() {
+                                                               ui.icon(
+                                                                   "chevron_"
+                                                                   "right",
+                                                                   {.sizePx =
+                                                                        12.0,
+                                                                    .color = theme
+                                                                        .onLayer0,
+                                                                    .family = theme
+                                                                        .fontIcon});
+                                                             });
+                                                       }
+                                                     });
+                                                 ui.text(
+                                                     it.name,
+                                                     {.sizePx =
+                                                          theme.fontSmaller,
+                                                      .weight = 450,
+                                                      .family = theme.fontMain,
+                                                      .color = theme.onLayer0,
+                                                      .align =
+                                                          ltk::TextAlign::Center,
+                                                      .wrap = true,
+                                                      .ellipsize = true,
+                                                      .maxLines = 2},
+                                                     ltk::SizeSpec::Fill());
+                                               });
+                                           if (onRecordItemId)
+                                             onRecordItemId(it, cell.id);
+                                         }
+                                       });
+                             } else {
+                               ui.column({.id = "folder_list",
+                                          .width = ltk::SizeSpec::Fill(),
+                                          .gap = 2.0},
+                                         [&]() {
+                                           for (const auto &it : items) {
+                                             auto scope = ui.idScope(it.path);
+                                             bool &hov =
+                                                 ui.state<bool>("hov", false);
+                                             Color bg = ui.animateColor(
+                                                 "bg",
+                                                 (!hasActionOverlay && hov)
+                                                     ? Color::transparentize(
+                                                           theme.onLayer0, 0.90)
+                                                     : Color::transparent());
+
+                                             ltk::InteractOpts interact;
+                                             interact.enabled =
+                                                 !hasActionOverlay;
+                                             interact.captureDrag = true;
+                                             interact.cursor =
+                                                 ltk::Cursor::Pointer;
+                                             interact.onHover = [&hov](bool h) {
+                                               hov = h;
+                                             };
+                                             interact.onClick =
+                                                 [it, onItemClick]() {
+                                                   if (onItemClick)
+                                                     onItemClick(it);
+                                                 };
+                                             interact.onRightClick =
+                                                 [it,
+                                                  onItemRightClick](ltk::Vec2) {
+                                                   if (onItemRightClick)
+                                                     onItemRightClick(it);
+                                                 };
+                                             interact.onDrag =
+                                                 [it, onItemDrag](ltk::Vec2 d,
+                                                                  ltk::Vec2,
+                                                                  int phase) {
+                                                   if (onItemDrag)
+                                                     onItemDrag(it, d, phase);
+                                                 };
+
+                                             auto row = ui.row(
+                                                 {.id = "lrow",
+                                                  .width = ltk::SizeSpec::Fill(),
+                                                  .height =
+                                                      ltk::SizeSpec::Fixed(42.0),
+                                                  .padding =
+                                                      ltk::Insets::xy(8.0, 0.0),
+                                                  .gap = 10.0,
+                                                  .align = ltk::Align::Center,
+                                                  .radius =
+                                                      ltk::CornerRadii::all(
+                                                          theme.radiusSm),
+                                                  .bg = bg,
+                                                  .interact =
+                                                      std::move(interact)},
+                                                 [&]() {
+                                                   drawItemVisual(it, 28.0,
+                                                                  26.0, 5.0);
+                                                   ui.text(
+                                                       it.name,
+                                                       {.sizePx =
+                                                            theme.fontSmall,
+                                                        .weight = 450,
+                                                        .family =
+                                                            theme.fontMain,
+                                                        .color = theme.onLayer0,
+                                                        .ellipsize = true},
+                                                       ltk::SizeSpec::Weight(
+                                                           1.0));
+                                                   if (it.isDir) {
+                                                     ui.icon(
+                                                         "chevron_right",
+                                                         {.sizePx = 18.0,
+                                                          .color =
+                                                              theme.subtext,
+                                                          .family =
+                                                              theme.fontIcon});
+                                                   } else {
+                                                     ui.text(
+                                                         it.sizeText,
+                                                         {.sizePx =
+                                                              theme.fontSmallest,
+                                                          .family =
+                                                              theme.fontMain,
+                                                          .color =
+                                                              theme.subtext});
+                                                   }
+                                                 });
+                                             if (onRecordItemId)
+                                               onRecordItemId(it, row.id);
+                                           }
+                                         });
+                             }
+                           });
+                       if (onRecordScrollId)
+                         onRecordScrollId(scrollResp.id);
+
+                       // Inline right-click file action overlay
+                       if (hasActionOverlay) {
+                         ui.box({.width = ltk::SizeSpec::Fill(),
+                                 .height = ltk::SizeSpec::Fill(),
+                                 .align = ltk::Align::Center,
+                                 .justify = ltk::Justify::Center,
+                                 .bg = Color::transparentize(theme.layer0, 0.15),
+                                 .interact = {.enabled = true,
+                                              .onClick = onDismissOverlay}},
+                                [&]() {
+                                  ui.column(
+                                      {.width = ltk::SizeSpec::Fixed(240.0),
+                                       .padding = ltk::Insets::all(7.0),
+                                       .gap = 2.0,
+                                       .radius = ltk::CornerRadii::all(
+                                           theme.radiusMd),
+                                       .bg = theme.layer1,
+                                       .border = {1.0, theme.layer0Border},
+                                       .interact = {.enabled = true}},
+                                      [&]() {
+                                        ui.row(
+                                            {.width = ltk::SizeSpec::Fill(),
+                                             .height =
+                                                 ltk::SizeSpec::Fixed(26.0),
+                                             .padding =
+                                                 ltk::Insets::xy(8.0, 0.0),
+                                             .gap = 8.0,
+                                             .align = ltk::Align::Center},
+                                            [&]() {
+                                              ui.text(
+                                                  actionTarget.name,
+                                                  {.sizePx = theme.fontSmall,
+                                                   .weight = 600,
+                                                   .family = theme.fontMain,
+                                                   .color = theme.onLayer0,
+                                                   .ellipsize = true},
+                                                  ltk::SizeSpec::Weight(1.0));
+                                              if (!actionTarget.isDir) {
+                                                ui.text(
+                                                    actionTarget.sizeText,
+                                                    {.sizePx =
+                                                         theme.fontSmallest,
+                                                     .family = theme.fontMain,
+                                                     .color = theme.subtext});
+                                              }
+                                            });
+
+                                        struct OvItem {
+                                          const char *icon;
+                                          std::string label;
+                                          bool destructive;
+                                          int idx;
+                                        };
+                                        OvItem ovItems[] = {
+                                            {actionTarget.isDir ? "folder_open"
+                                                                : "open_in_new",
+                                             actionTarget.isDir ? "Open folder"
+                                                                : "Open",
+                                             false, 0},
+                                            {"folder_open", "Show in folder",
+                                             false, 1},
+                                            {"file_copy", "Copy file", false, 2},
+                                            {"content_copy", "Copy path", false,
+                                             3},
+                                            {"delete", "Move to trash", true, 4},
+                                        };
+                                        for (size_t i = 0; i < 5; ++i) {
+                                          if (i == 4) {
+                                            ui.divider(
+                                                {.thickness = 1.0,
+                                                 .margin =
+                                                     ltk::Insets::xy(4.0, 2.0),
+                                                 .color = Color::transparentize(
+                                                     theme.subtext, 0.75)});
+                                          }
+                                          const auto &ov = ovItems[i];
+                                          auto sc = ui.idScope(ov.idx + 100);
+                                          bool &hov =
+                                              ui.state<bool>("hov", false);
+                                          Color hc =
+                                              ov.destructive
+                                                  ? Color::transparentize(
+                                                        theme.error, 0.85)
+                                                  : Color::transparentize(
+                                                        theme.onLayer0, 0.90);
+                                          Color fg = ov.destructive
+                                                         ? theme.error
+                                                         : theme.onLayer0;
+                                          ui.row(
+                                              {.width = ltk::SizeSpec::Fill(),
+                                               .height =
+                                                   ltk::SizeSpec::Fixed(32.0),
+                                               .padding =
+                                                   ltk::Insets::xy(8.0, 0.0),
+                                               .gap = 8.0,
+                                               .align = ltk::Align::Center,
+                                               .radius = ltk::CornerRadii::all(
+                                                   theme.radiusXs),
+                                               .bg = hov ? hc
+                                                         : Color::transparent(),
+                                               .interact =
+                                                   {.enabled = true,
+                                                    .cursor =
+                                                        ltk::Cursor::Pointer,
+                                                    .onClick =
+                                                        [onOverlayAction,
+                                                         idx = ov.idx]() {
+                                                          if (onOverlayAction)
+                                                            onOverlayAction(
+                                                                idx);
+                                                        },
+                                                    .onHover =
+                                                        [&hov](bool h) {
+                                                          hov = h;
+                                                        }}},
+                                              [&]() {
+                                                ui.icon(
+                                                    ov.icon,
+                                                    {.sizePx = 17.0,
+                                                     .color = fg,
+                                                     .family = theme.fontIcon});
+                                                ui.text(
+                                                    ov.label,
+                                                    {.sizePx = theme.fontSmall,
+                                                     .family = theme.fontMain,
+                                                     .color = fg});
+                                              });
+                                        }
+                                      });
+                                });
+                       }
+
+                       // Status toast
+                       if (!toast.empty()) {
+                         ui.box({.width = ltk::SizeSpec::Fill(),
+                                 .height = ltk::SizeSpec::Fill(),
+                                 .padding = ltk::Insets::trbl(0.0, 0.0, 8.0, 0.0),
+                                 .align = ltk::Align::Center,
+                                 .justify = ltk::Justify::End},
+                                [&]() {
+                                  ui.box({.padding = ltk::Insets::xy(12.0, 5.0),
+                                          .radius = ltk::CornerRadii::pill(),
+                                          .bg = theme.layer2,
+                                          .border = {1.0, theme.layer0Border}},
+                                         [&]() {
+                                           ui.text(
+                                               toast,
+                                               {.sizePx = theme.fontSmaller,
+                                                .family = theme.fontMain,
+                                                .color = theme.onLayer0});
+                                         });
+                                });
+                       }
+                     });
+               });
+         });
+}
+
+void FolderPopup::buildUi(ltk::UiContext &ui) {
+  if (!visible_ && !show_ && !host_.isPopupClosing())
     return;
-  double next = std::clamp(scrollY_ + dy * 2.5, 0.0, ms);
-  if (std::abs(next - scrollY_) > 0.05) {
-    scrollY_ = next;
-    surface_.requestFrame();
-  }
+  itemNodeIds_.clear();
+  std::string title = currentPath_ == "/"
+                          ? "/"
+                          : TaskbarApps::folderNameForPath(currentPath_);
+  buildDeclarativePopup(
+      ui, title, items_, icons_, gridMode(), sortByDate(), showHidden(),
+      !navStack_.empty(), animBodyHeight_.value(), 1.0, dndHoverOverPopup_,
+      statusToast_, hasActionTarget_, actionTarget_,
+      [this]() { navigateBack(); },
+      [this]() {
+        uint64_t now = lcore::steadyNowMs();
+        cfg_.mutableConfig().folderGridMode =
+            !cfg_.config().folderGridMode;
+        cfg_.scheduleSave(now);
+        resetScroll();
+        animBodyHeight_.animateTo(targetBodyHeight(), SpringSpec::PixelFast(),
+                                  now);
+        host_.requestRedraw();
+      },
+      [this]() {
+        uint64_t now = lcore::steadyNowMs();
+        cfg_.mutableConfig().folderSortByDate =
+            !cfg_.config().folderSortByDate;
+        cfg_.scheduleSave(now);
+        resetScroll();
+        loadDirectory();
+        host_.requestRedraw();
+      },
+      [this]() {
+        uint64_t now = lcore::steadyNowMs();
+        cfg_.mutableConfig().folderShowHidden =
+            !cfg_.config().folderShowHidden;
+        cfg_.scheduleSave(now);
+        loadDirectory();
+        animBodyHeight_.animateTo(targetBodyHeight(), SpringSpec::PixelFast(),
+                                  now);
+        host_.requestRedraw();
+      },
+      [this]() {
+        if (!currentPath_.empty())
+          DesktopEntries::execDetached({"xdg-open", currentPath_});
+        close(lcore::steadyNowMs());
+      },
+      [this](const FileItem &it) {
+        if (dragStarted_)
+          return;
+        if (it.isDir) {
+          navigateInto(it.path);
+        } else {
+          DesktopEntries::execDetached({"xdg-open", it.path});
+          close(lcore::steadyNowMs());
+        }
+      },
+      [this](const FileItem &it) {
+        actionTarget_ = it;
+        hasActionTarget_ = true;
+        host_.requestRedraw();
+      },
+      [this](const FileItem &it, ltk::Vec2 delta, int phase) {
+        if (phase == 0) {
+          dragStarted_ = false;
+          dragAccumX_ = dragAccumY_ = 0.0;
+        } else if (phase == 1 && !dragStarted_ && !hasActionTarget_) {
+          dragAccumX_ += delta.x;
+          dragAccumY_ += delta.y;
+          if (std::hypot(dragAccumX_, dragAccumY_) > 7.0) {
+            dragStarted_ = true;
+            startDragForItem(it);
+          }
+        } else if (phase == 2) {
+          dragStarted_ = false;
+          dragAccumX_ = dragAccumY_ = 0.0;
+        }
+      },
+      [this]() {
+        hasActionTarget_ = false;
+        host_.requestRedraw();
+      },
+      [this](int idx) { handleOverlayAction(idx); },
+      [this](const FileItem &it, ltk::WidgetId id) {
+        itemNodeIds_.push_back({it.path, id});
+      },
+      [this](ltk::WidgetId sid) {
+        scrollWidgetId_ = sid;
+        if (resetScrollPending_ && scrollWidgetId_ != 0) {
+          host_.ui().setScrollOffsetByWidgetId(scrollWidgetId_, 0.0, 0.0,
+                                               false);
+          resetScrollPending_ = false;
+        }
+      });
 }
 
-void FolderPopup::handleKey(uint32_t keysym, uint32_t /*mods*/,
-                            const std::string & /*utf8*/) {
-  if (keysym == XKB_KEY_Escape) {
-    if (hasActionTarget_) {
-      hasActionTarget_ = false;
-      surface_.requestFrame();
-    } else {
-      close(WaylandApp::nowMs());
-    }
-  } else if (keysym == XKB_KEY_BackSpace) {
-    if (hasActionTarget_) {
-      hasActionTarget_ = false;
-      surface_.requestFrame();
-    } else {
-      navigateBack();
-    }
-  }
-}
-
-void FolderPopup::handleDndDrop(double /*x*/, double /*y*/,
-                                const std::vector<std::string> &uris) {
+void FolderPopup::handleDndDrop(const std::vector<std::string> &uris) {
   if (currentPath_.empty() || uris.empty())
     return;
   int copied = 0;
   for (const auto &u : uris) {
-    std::string p = u;
-    if (p.rfind("file://", 0) == 0)
-      p = p.substr(7);
-    std::string decoded;
-    decoded.reserve(p.size());
-    for (size_t i = 0; i < p.size(); ++i) {
-      if (p[i] == '%' && i + 2 < p.size()) {
-        int v = 0;
-        if (std::sscanf(p.substr(i + 1, 2).c_str(), "%x", &v) == 1) {
-          decoded.push_back(static_cast<char>(v));
-          i += 2;
-          continue;
-        }
-      }
-      decoded.push_back(p[i]);
-    }
+    std::string decoded = decodeFileUri(u);
     if (!decoded.empty() && decoded != currentPath_) {
       DesktopEntries::execDetached({"gio", "copy", decoded, currentPath_});
-      copied++;
+      ++copied;
     }
   }
   if (copied > 0) {
-    showToast("Copied into folder", WaylandApp::nowMs());
-    dirReloadAtMs_ = WaylandApp::nowMs() + 250;
+    uint64_t now = lcore::steadyNowMs();
+    showToast("Copied into folder", now);
+    dirReloadAtMs_ = now + 250;
   }
 }
 

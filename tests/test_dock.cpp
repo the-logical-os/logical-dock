@@ -1,0 +1,157 @@
+#include "core/ConfigManager.hpp"
+#include "core/UriUtils.hpp"
+#include "services/IconTheme.hpp"
+#include "services/ProgressTracker.hpp"
+#include "services/TaskbarApps.hpp"
+#include "ui/DockWindow.hpp"
+#include "ui/FolderPopup.hpp"
+
+#include <logical-core/IpcServer.hpp>
+#include <logical-toolkit/Ui.hpp>
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int gFailures = 0;
+
+void check(bool cond, const char *expr, int line) {
+  if (!cond) {
+    std::cerr << "[FAIL] line " << line << ": " << expr << "\n";
+    ++gFailures;
+  }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+void testTaskbarAndUriHelpers() {
+  CHECK(ldock::TaskbarApps::isFolder("folder:/home/user/Downloads"));
+  CHECK(!ldock::TaskbarApps::isFolder("kitty"));
+  CHECK(ldock::TaskbarApps::folderPathForId("folder:/home/user/Downloads/") ==
+        "/home/user/Downloads");
+  CHECK(ldock::TaskbarApps::folderNameForPath("/home/user/Downloads") ==
+        "Downloads");
+  CHECK(ldock::TaskbarApps::normalizeId("org.kde.Dolphin") ==
+        "org.kde.dolphin");
+
+  auto uris = ldock::parseUriList(
+      "# comment\r\nfile:///tmp/My%20Folder/\r\n\r\nfile:///tmp/test.txt\n");
+  CHECK(uris.size() == 2);
+  CHECK(ldock::decodeFileUri(uris[0]) == "/tmp/My Folder");
+  CHECK(ldock::decodeFileUri(uris[1]) == "/tmp/test.txt");
+  CHECK(ldock::encodeFileUri("/tmp/My Folder") == "file:///tmp/My%20Folder");
+  CHECK(ldock::extractSingleLocalPath({uris[0]}) == "/tmp/My Folder");
+  CHECK(ldock::extractSingleLocalPath(uris).empty());
+}
+
+void testProgressParsing() {
+  auto p1 = ldock::ProgressTracker::getProgressFromTitle("Downloading 64%");
+  CHECK(p1.active && !p1.indeterminate && std::abs(p1.progress - 0.64) < 0.01);
+
+  auto p2 = ldock::ProgressTracker::getProgressFromTitle("plain window title");
+  CHECK(!p2.active);
+}
+
+void testSnapAnimationsAndIpcPath() {
+  ltk::SpringValue sv{0.0};
+  ltk::setSnapAnimations(true);
+  sv.animateTo(42.0, ltk::SpringSpec::PixelFast(), 100.0);
+  CHECK(!sv.running());
+  CHECK(std::abs(sv.value() - 42.0) < 1e-6);
+  ltk::setSnapAnimations(false);
+
+  std::string sockPath = lcore::IpcServer::socketPathFor("logical-dock");
+  CHECK(!sockPath.empty());
+  CHECK(sockPath.find("logical-dock") != std::string::npos);
+}
+
+void testThemeAndSnapshots() {
+  ltk::Theme theme = ltk::Theme::dark();
+  theme.recomputeDerived();
+  ldock::DockConfig cfg;
+  cfg.squircleTiles = true;
+  cfg.searchStyle = "pill";
+  cfg.height = 56.0;
+
+  ldock::IconTheme icons;
+  std::filesystem::create_directories(LDOCK_SNAPSHOT_DIR);
+
+  // 1. Declarative Dock strip snapshot (with hover magnification, progress bar,
+  // active window dots, separator, folder pin, and tooltip)
+  {
+    std::vector<ldock::ui::DockWindow::SnapshotItem> items = {
+        {"org.kde.dolphin", "system-file-manager", 1, true, false, false, {}},
+        {"kitty", "utilities-terminal", 2, false, false, false, {}},
+        {"folder:/tmp", "folder", 0, false, true, false, {}},
+        {"SEPARATOR", "", 0, false, false, true, {}},
+        {"firefox", "firefox", 1, false, false, false, {0.65, false, true}},
+    };
+
+    ltk::UiContext ui;
+    ltk::Painter painter = ltk::Painter::createOffscreen(720, 140, 1.0);
+    painter.fillRect({0, 0, 720, 140}, ltk::Color::fromHex("#1a1b24"));
+
+    ui.beginFrame(720, 140, 0.0, theme);
+    ldock::ui::DockWindow::buildSnapshotDock(ui, cfg, icons, items, true, 1,
+                                             "Kitty Terminal", 42.0);
+    ui.endFrame(painter);
+
+    std::string outPath = std::string(LDOCK_SNAPSHOT_DIR) + "/dock_bar.png";
+    CHECK(painter.savePng(outPath));
+    CHECK(painter.samplePixel(360, 104).a > 0.5);
+    // Tooltip pill should float cleanly above the dock pill (around x=402, y=56)
+    ltk::Color tipPx = painter.samplePixel(402, 56);
+    CHECK(tipPx.a > 0.5 && tipPx.r > 0.4);
+  }
+
+  // 2. Declarative FolderPopup snapshot (3-column grid + header toolbar + toast)
+  {
+    std::vector<ldock::ui::FolderPopup::FileItem> files = {
+        {"Projects", "/tmp/Projects", "", true, false, 0, 0, "folder"},
+        {"Notes.md", "/tmp/Notes.md", "4.2 KB", false, false, 4300, 0,
+         "text-plain"},
+        {"report.pdf", "/tmp/report.pdf", "1.4 MB", false, false, 1468006, 0,
+         "application-pdf"},
+        {"photo.png", "/tmp/photo.png", "820 KB", false, true, 839680, 0,
+         "image-x-generic"},
+        {"archive.tar.zst", "/tmp/archive.tar.zst", "12.5 MB", false, false,
+         13107200, 0, "package-x-generic"},
+    };
+    ldock::ui::FolderPopup::FileItem emptyTarget;
+
+    ltk::UiContext ui;
+    ltk::Painter painter = ltk::Painter::createOffscreen(400, 320, 1.0);
+    painter.fillRect({0, 0, 400, 320}, ltk::Color::fromHex("#1a1b24"));
+
+    ui.beginFrame(400, 320, 0.0, theme);
+    ldock::ui::FolderPopup::buildDeclarativePopup(
+        ui, "Downloads", files, icons, true, true, false, true, 210.0, 1.0,
+        false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {});
+    ui.endFrame(painter);
+
+    std::string outPath =
+        std::string(LDOCK_SNAPSHOT_DIR) + "/dock_folder_popup.png";
+    CHECK(painter.savePng(outPath));
+    CHECK(painter.samplePixel(200, 180).a > 0.5);
+  }
+}
+
+} // namespace
+
+int main() {
+  testTaskbarAndUriHelpers();
+  testProgressParsing();
+  testSnapAnimationsAndIpcPath();
+  testThemeAndSnapshots();
+  if (gFailures > 0) {
+    std::cerr << gFailures << " failure(s).\n";
+    return 1;
+  }
+  std::cout << "All logical-dock tests passed.\n";
+  return 0;
+}

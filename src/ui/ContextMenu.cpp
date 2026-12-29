@@ -1,85 +1,96 @@
 #include "ui/ContextMenu.hpp"
-#include "ui/CairoHelpers.hpp"
-#include "wayland/WlrLayerShellProtocol.hpp"
+
+#include <logical-core/Time.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <fcntl.h>
-#include <linux/input-event-codes.h>
 #include <malloc.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <unordered_set>
 
 namespace ldock::ui {
 
-ContextMenu::ContextMenu(WaylandApp &wl, ConfigManager &cfg, IconTheme &icons,
+ContextMenu::ContextMenu(ltk::wayland::AppLoop &wl,
+                         ltk::wayland::ForeignToplevelManager &toplevels,
+                         ConfigManager &cfg, IconTheme &icons,
                          DesktopEntries &desktop, TaskbarApps &taskbar,
                          HyprlandClient &hypr)
-    : wl_(wl), cfg_(cfg), icons_(icons), desktop_(desktop), taskbar_(taskbar),
-      hypr_(hypr), surface_(wl) {
-  surface_.onRender = [this](cairo_t *cr, int w, int h) { render(cr, w, h); };
-  surface_.onPointerLeave = [this]() {
-    hoveredIdx_ = -1;
-    wl_.setCursor(CursorKind::Default);
-    surface_.requestFrame();
+    : wl_(wl), toplevels_(toplevels), cfg_(cfg), icons_(icons),
+      desktop_(desktop), taskbar_(taskbar), hypr_(hypr), surface_(wl),
+      host_(wl, surface_, cfg.theme()) {
+  surface_.onConfigured = [this](int, int) {
+    if (show_ && !host_.isPopupClosing() && surface_.wlSurface()) {
+      wl_.addDismissableSurface(surface_.wlSurface(),
+                                [this]() { close(lcore::steadyNowMs()); });
+    }
+    host_.requestRedraw();
   };
-  surface_.onPointerMotion = [this](double x, double y, uint32_t) {
-    handleMotion(x, y);
+  surface_.onClosed = [this]() {
+    show_ = false;
+    visible_ = false;
+    host_.resetPopupAnimation();
+    if (onVisibilityChanged)
+      onVisibilityChanged();
   };
-  surface_.onPointerButton = [this](uint32_t btn, bool pressed, double x,
-                                    double y, uint32_t) {
-    handleButton(btn, pressed, x, y);
-  };
+  host_.setBuild([this](ltk::UiContext &ui) { buildUi(ui); });
 }
 
 ContextMenu::~ContextMenu() {
+  surface_.onConfigured = nullptr;
+  surface_.onClosed = nullptr;
   closeSurface();
-  if (pickerPipeFd_ >= 0)
-    close(pickerPipeFd_);
+  closePickerPipe();
   if (pickerPid_ > 0) {
     int st = 0;
     waitpid(pickerPid_, &st, WNOHANG);
+    pickerPid_ = -1;
   }
 }
 
-void ContextMenu::open(wl_output *output, double anchorCenterX,
-                       double dockActiveSurfaceHeight, ContextTargetKind kind,
+void ContextMenu::open(zwlr_layer_surface_v1 *parentDockLayer, int anchorLocalX,
+                       int anchorLocalY, ContextTargetKind kind,
                        const TaskbarAppEntry &entry, uint64_t nowMs) {
-  output_ = output;
-  anchorCenterX_ = anchorCenterX;
-  dockSurfaceHeight_ = dockActiveSurfaceHeight;
+  if (!parentDockLayer)
+    return;
+  parentDockLayer_ = parentDockLayer;
+  anchorLocalX_ = anchorLocalX;
+  anchorLocalY_ = anchorLocalY;
   targetKind_ = kind;
   entry_ = entry;
   desktopEntry_ = (kind == ContextTargetKind::App)
                       ? desktop_.heuristicLookup(entry.appId)
                       : nullptr;
-  hoveredIdx_ = -1;
-  pressedIdx_ = -1;
 
+  host_.setTheme(cfg_.theme());
   rebuildItems();
   show_ = true;
-  openProgress_.animateTo(1.0, 160.0, EasingType::OutCubic, nowMs);
   openSurface(nowMs);
   if (onVisibilityChanged)
     onVisibilityChanged();
 }
 
-void ContextMenu::close(uint64_t nowMs) {
+void ContextMenu::close(uint64_t /*nowMs*/) {
   if (!show_)
     return;
   show_ = false;
-  wl_.stopFocusGrab();
-  openProgress_.animateTo(0.0, 110.0, EasingType::InQuad, nowMs);
+  if (surface_.wlSurface())
+    wl_.removeDismissableSurface(surface_.wlSurface());
+  if (surface_.clearInputRegion())
+    surface_.commit();
+  if (!surface_.isConfigured() || ltk::snapAnimations()) {
+    closeSurface();
+    return;
+  }
   if (onVisibilityChanged)
     onVisibilityChanged();
+  host_.closeToPivot([this]() { closeSurface(); });
 }
 
 void ContextMenu::hideImmediate() {
   show_ = false;
-  wl_.stopFocusGrab();
-  openProgress_.setImmediate(0.0);
+  host_.resetPopupAnimation();
   closeSurface();
 }
 
@@ -138,11 +149,12 @@ void ContextMenu::rebuildItems() {
       addAction(
           o.label, sel ? "radio_button_checked" : "radio_button_unchecked",
           [this, val]() {
+            uint64_t now = lcore::steadyNowMs();
             cfg_.mutableConfig().searchStyle = val;
-            cfg_.scheduleSave(WaylandApp::nowMs());
+            cfg_.scheduleSave(now);
             if (onModelChanged)
               onModelChanged();
-            close(WaylandApp::nowMs());
+            close(now);
           },
           false, sel, "", 32.0);
     }
@@ -152,21 +164,22 @@ void ContextMenu::rebuildItems() {
     addAction("Overview", "apps", [this]() {
       DesktopEntries::execDetached(
           {"qs", "-c", "ii", "ipc", "call", "search", "appsToggle"});
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
     });
     addAction("Pin folder...", "create_new_folder", [this]() {
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
       launchFolderPicker();
     });
     bool sq = cfg_.config().squircleTiles;
     addAction(
         "Squircle icons", sq ? "check_box" : "check_box_outline_blank",
         [this]() {
+          uint64_t now = lcore::steadyNowMs();
           cfg_.mutableConfig().squircleTiles = !cfg_.config().squircleTiles;
-          cfg_.scheduleSave(WaylandApp::nowMs());
+          cfg_.scheduleSave(now);
           if (onModelChanged)
             onModelChanged();
-          close(WaylandApp::nowMs());
+          close(now);
         },
         false, sq);
     addSeparator();
@@ -175,7 +188,7 @@ void ContextMenu::rebuildItems() {
     addAction("Dock Settings...", "settings", [this]() {
       DesktopEntries::execDetached(
           {"logical-settings", "--app", "logical-dock"});
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
     });
   } else if (targetKind_ == ContextTargetKind::Search) {
     addSearchStyleSwitcher();
@@ -183,34 +196,34 @@ void ContextMenu::rebuildItems() {
     addAction("Open search", "search", [this]() {
       DesktopEntries::execDetached(
           {"qs", "-c", "ii", "ipc", "call", "search", "toggle"});
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
     });
   } else if (targetKind_ == ContextTargetKind::Folder) {
     std::string fPath = TaskbarApps::folderPathForId(entry_.appId);
     std::string fId = entry_.appId;
     addAction("Browse folder", "folder_open", [this, fId]() {
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
       if (onBrowseFolderRequested)
         onBrowseFolderRequested(fId);
     });
     addAction("Open in file manager", "open_in_new", [this, fPath]() {
       if (!fPath.empty())
         DesktopEntries::execDetached({"xdg-open", fPath});
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
     });
     addAction("Pin another folder...", "create_new_folder", [this]() {
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
       launchFolderPicker();
     });
     addSeparator();
     addAction("Unpin from dock", "keep_off", [this, fId]() {
-      taskbar_.unpinApp(fId, WaylandApp::nowMs());
+      uint64_t now = lcore::steadyNowMs();
+      taskbar_.unpinApp(fId, now);
       if (onModelChanged)
         onModelChanged();
-      close(WaylandApp::nowMs());
+      close(now);
     });
   } else {
-    // Regular app
     if (desktopEntry_ && !desktopEntry_->actions.empty()) {
       for (const auto &act : desktopEntry_->actions) {
         std::string execCmd = act.exec;
@@ -222,7 +235,7 @@ void ContextMenu::rebuildItems() {
             act.name, act.icon.empty() ? "play_arrow" : "",
             [this, execCmd, wdir, icon, dname, dpath]() {
               DesktopEntries::executeCommand(execCmd, wdir, icon, dname, dpath);
-              close(WaylandApp::nowMs());
+              close(lcore::steadyNowMs());
             },
             false, false, act.icon);
       }
@@ -237,7 +250,7 @@ void ContextMenu::rebuildItems() {
       } else if (!entry_.appId.empty()) {
         DesktopEntries::execDetached({entry_.appId});
       }
-      close(WaylandApp::nowMs());
+      close(lcore::steadyNowMs());
     });
 
     if (!entry_.toplevels.empty()) {
@@ -246,9 +259,9 @@ void ContextMenu::rebuildItems() {
       addAction(closeLabel, "close", [this]() {
         for (const auto &tl : entry_.toplevels) {
           if (tl)
-            wl_.closeToplevel(tl->id);
+            toplevels_.close(tl->id);
         }
-        close(WaylandApp::nowMs());
+        close(lcore::steadyNowMs());
       });
 
       addAction(
@@ -256,15 +269,14 @@ void ContextMenu::rebuildItems() {
           [this]() {
             hypr_.refreshState();
             auto addrs = hypr_.addressesForApp(entry_.appId);
-            for (const auto &addr : addrs) {
+            for (const auto &addr : addrs)
               hypr_.dispatch("closewindow address:" + addr);
-            }
             auto pids = hypr_.pidsForApp(entry_.appId);
             for (int pid : pids) {
               if (pid > 0)
                 kill(pid, SIGKILL);
             }
-            close(WaylandApp::nowMs());
+            close(lcore::steadyNowMs());
           },
           true);
     }
@@ -273,23 +285,28 @@ void ContextMenu::rebuildItems() {
     bool pinned = taskbar_.isPinned(entry_.appId);
     addAction(pinned ? "Unpin from taskbar" : "Pin to taskbar",
               pinned ? "keep_off" : "keep", [this]() {
-                taskbar_.togglePin(entry_.appId, WaylandApp::nowMs());
+                uint64_t now = lcore::steadyNowMs();
+                taskbar_.togglePin(entry_.appId, now);
                 if (onModelChanged)
                   onModelChanged();
-                close(WaylandApp::nowMs());
+                close(now);
               });
   }
 
+  ltk::Painter meas = ltk::Painter::createOffscreen(1, 1);
   double maxTextW = 140.0;
   for (const auto &it : items_) {
     if (it.kind == ItemKind::Separator)
       continue;
-    double sz = (it.kind == ItemKind::SectionLabel) ? theme.fontSmaller
+    ltk::TextStyle ts;
+    ts.family = theme.fontMain;
+    ts.sizePx = (it.kind == ItemKind::SectionLabel) ? theme.fontSmaller
                                                     : theme.fontSmall;
-    Vec2 ext = measureTextNoCr(it.label, theme.fontMain, sz);
+    ts.weight = (it.kind == ItemKind::SectionLabel) ? 500 : 450;
+    Vec2 ext = meas.measureText(it.label, ts);
     double rowW = (it.kind == ItemKind::SectionLabel)
                       ? (ext.x + 20.0)
-                      : (10.0 + 18.0 + 8.0 + ext.x + 10.0);
+                      : (10.0 + 18.0 + 8.0 + ext.x + 12.0);
     maxTextW = std::max(maxTextW, rowW);
   }
 
@@ -297,61 +314,170 @@ void ContextMenu::rebuildItems() {
   menuW_ = innerW + pad * 2.0;
 
   double totalH = pad;
-  const double spacing = 2.0;
+  constexpr double kSpacing = 2.0;
   for (size_t i = 0; i < items_.size(); ++i) {
     if (i > 0)
-      totalH += spacing;
+      totalH += kSpacing;
     totalH += items_[i].height;
   }
   totalH += pad;
   menuH_ = totalH;
+}
 
-  // Lay out item rects relative to surface coordinates (bottom margin =
-  // elevationMargin)
-  double curY = theme.elevationMargin + pad;
-  double leftX = theme.elevationMargin + pad;
-  for (size_t i = 0; i < items_.size(); ++i) {
-    if (i > 0)
-      curY += spacing;
-    items_[i].rect = {leftX, curY, innerW, items_[i].height};
-    curY += items_[i].height;
-  }
+void ContextMenu::buildUi(ltk::UiContext &ui) {
+  if (!visible_ && !show_ && !host_.isPopupClosing())
+    return;
+
+  const auto &theme = ui.theme();
+  const double pad = 6.0;
+  const double elev = DockMetrics::kElevationMargin;
+
+  ui.box({.width = ltk::SizeSpec::Fill(),
+          .height = ltk::SizeSpec::Fill(),
+          .padding = ltk::Insets::all(elev),
+          .align = ltk::Align::Center,
+          .justify = ltk::Justify::End},
+         [&]() {
+           ui.column({.id = "ctx_card",
+                      .width = ltk::SizeSpec::Fixed(menuW_),
+                      .padding = ltk::Insets::all(pad),
+                      .gap = 2.0,
+                      .radius = ltk::CornerRadii::all(DockMetrics::kWindowRounding),
+                      .bg = theme.layer0,
+                      .border = {1.0, theme.layer0Border},
+                      .shadow = {7.0, 2.0, theme.shadowSoft},
+                      .opacity = 1.0,
+                      .clip = true},
+                     [&]() {
+                       for (size_t i = 0; i < items_.size(); ++i) {
+                         const auto &it = items_[i];
+                         auto idGuard = ui.idScope(static_cast<int>(i));
+                         if (it.kind == ItemKind::Separator) {
+                           ui.divider({.thickness = 1.0,
+                                       .margin = ltk::Insets::xy(4.0, 2.0),
+                                       .color = Color::transparentize(
+                                           theme.subtext, 0.75)});
+                           continue;
+                         }
+                         if (it.kind == ItemKind::SectionLabel) {
+                           ui.box({.width = ltk::SizeSpec::Fill(),
+                                   .height = ltk::SizeSpec::Fixed(it.height),
+                                   .padding = ltk::Insets::xy(10.0, 0.0),
+                                   .justify = ltk::Justify::Center},
+                                  [&]() {
+                                    ui.text(it.label,
+                                            {.sizePx = theme.fontSmaller,
+                                             .weight = 500,
+                                             .family = theme.fontMain,
+                                             .color = theme.subtext,
+                                             .ellipsize = true});
+                                  });
+                           continue;
+                         }
+
+                         bool &hov = ui.state<bool>("hov", false);
+                         bool &prs = ui.state<bool>("prs", false);
+                         Color targetBg =
+                             prs ? Color::transparentize(theme.onLayer0, 0.86)
+                                 : (hov ? Color::transparentize(theme.onLayer0,
+                                                                0.92)
+                                        : Color::transparent());
+                         Color rowBg = ui.animateColor("bg", targetBg);
+                         Color fg = it.destructive
+                                        ? theme.error
+                                        : (it.activeHighlight ? theme.primary
+                                                              : theme.onLayer0);
+
+                         ltk::InteractOpts interact;
+                         interact.enabled = true;
+                         interact.cursor = ltk::Cursor::Pointer;
+                         interact.onHover = [&hov](bool h) { hov = h; };
+                         interact.onPress = [&prs](bool p) { prs = p; };
+                         interact.onClick = [this, i]() {
+                           if (i < items_.size() && items_[i].onClick)
+                             items_[i].onClick();
+                         };
+
+                         ui.row({.id = "row",
+                                 .width = ltk::SizeSpec::Fill(),
+                                 .height = ltk::SizeSpec::Fixed(it.height),
+                                 .padding = ltk::Insets::xy(10.0, 0.0),
+                                 .gap = 8.0,
+                                 .align = ltk::Align::Center,
+                                 .radius = ltk::CornerRadii::all(
+                                     DockMetrics::kWindowRounding - pad),
+                                 .bg = rowBg,
+                                 .interact = std::move(interact)},
+                                [&]() {
+                                  if (!it.appIconName.empty()) {
+                                    ltk::Image img =
+                                        icons_.getIcon(it.appIconName, 18);
+                                    if (img) {
+                                      ui.image(img, 18.0, 18.0,
+                                               ltk::ImageFit::Contain);
+                                    } else {
+                                      ui.icon("play_arrow",
+                                              {.sizePx = 18.0,
+                                               .color = fg,
+                                               .family = theme.fontIcon});
+                                    }
+                                  } else if (!it.materialIcon.empty()) {
+                                    ui.icon(it.materialIcon,
+                                            {.sizePx = 18.0,
+                                             .color = fg,
+                                             .family = theme.fontIcon});
+                                  }
+                                  ui.text(it.label,
+                                          {.sizePx = theme.fontSmall,
+                                           .weight = 450,
+                                           .family = theme.fontMain,
+                                           .color = fg,
+                                           .ellipsize = true},
+                                          ltk::SizeSpec::Weight(1.0));
+                                });
+                       }
+                     });
+         });
 }
 
 void ContextMenu::openSurface(uint64_t /*nowMs*/) {
-  const auto &theme = cfg_.theme();
-  int surfW = static_cast<int>(std::ceil(menuW_ + theme.elevationMargin * 2.0));
-  int surfH = static_cast<int>(std::ceil(menuH_ + theme.elevationMargin * 2.0));
+  const double elev = DockMetrics::kElevationMargin;
+  int surfW = static_cast<int>(std::ceil(menuW_ + elev * 2.0));
+  int surfH = static_cast<int>(std::ceil(menuH_ + elev * 2.0));
 
-  OutputInfo *outInfo = wl_.findOutputByWl(output_);
-  int scrW = outInfo ? outInfo->width : 1920;
-  int leftMargin = static_cast<int>(std::round(anchorCenterX_ - surfW * 0.5));
-  leftMargin = std::clamp(leftMargin, 4, std::max(4, scrW - surfW - 4));
-  int bottomMargin = static_cast<int>(
-      std::round(dockSurfaceHeight_ + 8.0 - theme.elevationMargin));
+  ltk::wayland::PopupConfig pcfg;
+  pcfg.parentLayer = parentDockLayer_;
+  pcfg.width = surfW;
+  pcfg.height = surfH;
+  pcfg.anchorRect = {anchorLocalX_, anchorLocalY_, 1, 1};
+  pcfg.placement = ltk::wayland::PopupPlacement::Above;
+  pcfg.offsetY = -8 + static_cast<int>(elev);
+  pcfg.grab = false;
+  pcfg.interactive = true;
+  pcfg.hasCustomInputRect = true;
+  pcfg.inputRect = {static_cast<int>(elev), static_cast<int>(elev),
+                    static_cast<int>(std::ceil(menuW_)),
+                    static_cast<int>(std::ceil(menuH_))};
 
   if (!surface_.isCreated()) {
-    uint32_t anchor =
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
-    surface_.create(output_, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, anchor, surfW,
-                    surfH, "logical-dock:menu", 0);
-    surface_.setExclusiveZone(-1);
-  } else if (surface_.width() != surfW || surface_.height() != surfH) {
-    surface_.setSize(surfW, surfH);
+    surface_.create(pcfg);
+  } else if (!surface_.reposition(pcfg)) {
+    closeSurface();
+    surface_.create(pcfg);
   }
-  surface_.setMargins(0, 0, bottomMargin, leftMargin);
-  surface_.setInputRect(0, 0, surfW, surfH);
-  surface_.commitState();
 
-  wl_.startFocusGrab({surface_.surface()},
-                     [this]() { close(WaylandApp::nowMs()); });
-
+  host_.openFromPivot({surfW * 0.5, surfH - elev});
+  if (surface_.isConfigured() && surface_.wlSurface()) {
+    wl_.addDismissableSurface(surface_.wlSurface(),
+                              [this]() { close(lcore::steadyNowMs()); });
+  }
   visible_ = true;
-  surface_.requestFrame();
+  host_.requestRedraw();
 }
 
 void ContextMenu::closeSurface() {
-  wl_.stopFocusGrab();
+  if (surface_.wlSurface())
+    wl_.removeDismissableSurface(surface_.wlSurface());
   bool wasCreated = surface_.isCreated();
   if (wasCreated) {
     surface_.destroy();
@@ -362,159 +488,10 @@ void ContextMenu::closeSurface() {
     onVisibilityChanged();
 }
 
-void ContextMenu::tick(uint64_t nowMs) {
-  pollFolderPicker(nowMs);
-  if (!visible_ && !show_)
-    return;
-
-  bool anim = openProgress_.update(nowMs);
-  if (!show_ && openProgress_.value() <= 0.002) {
-    closeSurface();
-    return;
-  }
-  if (anim && surface_.isCreated()) {
-    surface_.requestFrame();
-  }
-}
+void ContextMenu::tick(uint64_t nowMs) { pollFolderPicker(nowMs); }
 
 uint64_t ContextMenu::nextWakeupMs(uint64_t /*nowMs*/) const {
-  if ((visible_ || show_) && openProgress_.running()) {
-    return 16;
-  }
   return UINT64_MAX;
-}
-
-void ContextMenu::render(cairo_t *cr, int /*w*/, int h) {
-  double prog = openProgress_.value();
-  if (prog <= 0.001)
-    return;
-
-  const auto &theme = cfg_.theme();
-  double pad = 6.0;
-  double bgX = theme.elevationMargin;
-  double targetBgH = menuH_;
-  double curBgH = std::max(0.0, targetBgH * prog);
-  double bgBottomY = h - theme.elevationMargin;
-  double bgY = bgBottomY - curBgH;
-  double alpha = std::min(1.0, prog * 2.5);
-
-  bool useGroup = (alpha < 0.999);
-  if (useGroup)
-    cairo_push_group(cr);
-
-  if (curBgH > 10.0) {
-    ldock::ui::drawSoftShadow(cr, bgX, bgY, menuW_, curBgH, theme.windowRounding,
-                   theme.colors.colShadow, 7.0, 2.0);
-  }
-  ldock::ui::drawRoundedRect(cr, bgX, bgY, menuW_, curBgH, theme.windowRounding,
-                  theme.colors.colLayer0, theme.colors.colLayer0Border, 1.0);
-
-  cairo_save(cr);
-  roundedRectPath(cr, bgX + 1, bgY + 1, menuW_ - 2, std::max(0.0, curBgH - 2),
-                  std::max(0.0, theme.windowRounding - 1));
-  cairo_clip(cr);
-
-  double slideY = (1.0 - prog) * 12.0;
-  cairo_translate(cr, 0.0, slideY);
-
-  for (size_t i = 0; i < items_.size(); ++i) {
-    const auto &it = items_[i];
-    if (it.kind == ItemKind::Separator) {
-      double sy = it.rect.y + it.rect.h * 0.5;
-      Color lineCol = Color::transparentize(theme.colors.colSubtext, 0.75);
-      ldock::ui::setColor(cr, lineCol);
-      cairo_set_line_width(cr, 1.0);
-      cairo_move_to(cr, it.rect.x, sy);
-      cairo_line_to(cr, it.rect.x + it.rect.w, sy);
-      cairo_stroke(cr);
-      continue;
-    }
-    if (it.kind == ItemKind::SectionLabel) {
-      drawText(cr, it.label, theme.fontMain, theme.fontSmaller,
-               theme.colors.colSubtext, it.rect.x + 10.0, it.rect.y,
-               it.rect.w - 16.0, it.rect.h, TextAlign::Left);
-      continue;
-    }
-
-    bool isHover = (static_cast<int>(i) == hoveredIdx_);
-    bool isPress = (static_cast<int>(i) == pressedIdx_);
-    if (isPress) {
-      ldock::ui::drawRoundedRect(cr, it.rect.x, it.rect.y, it.rect.w, it.rect.h,
-                      theme.windowRounding - pad,
-                      Color::transparentize(theme.colors.colOnLayer0, 0.86));
-    } else if (isHover) {
-      ldock::ui::drawRoundedRect(cr, it.rect.x, it.rect.y, it.rect.w, it.rect.h,
-                      theme.windowRounding - pad,
-                      Color::transparentize(theme.colors.colOnLayer0, 0.92));
-    }
-
-    Color fg = it.destructive ? theme.m3.m3error
-                              : (it.activeHighlight ? theme.colors.colPrimary
-                                                    : theme.colors.colOnLayer0);
-
-    double iconCenterX = it.rect.x + 10.0 + 9.0;
-    double iconCenterY = it.rect.y + it.rect.h * 0.5;
-    if (!it.appIconName.empty()) {
-      if (auto *surf = icons_.getIconSurface(it.appIconName, 18)) {
-        drawSurfaceScaled(cr, surf, iconCenterX - 9.0, iconCenterY - 9.0, 18.0,
-                          18.0);
-      } else {
-        ldock::ui::drawMaterialSymbol(cr, "play_arrow", 18.0, fg, iconCenterX,
-                           iconCenterY);
-      }
-    } else if (!it.materialIcon.empty()) {
-      ldock::ui::drawMaterialSymbol(cr, it.materialIcon, 18.0, fg, iconCenterX,
-                         iconCenterY);
-    }
-
-    double textX = it.rect.x + 10.0 + 18.0 + 8.0;
-    double textW = std::max(10.0, it.rect.x + it.rect.w - 10.0 - textX);
-    drawText(cr, it.label, theme.fontMain, theme.fontSmall, fg, textX,
-             it.rect.y, textW, it.rect.h, TextAlign::Left);
-  }
-
-  cairo_restore(cr);
-
-  if (useGroup) {
-    cairo_pop_group_to_source(cr);
-    cairo_paint_with_alpha(cr, alpha);
-  }
-}
-
-void ContextMenu::handleMotion(double x, double y) {
-  int nextHover = -1;
-  for (size_t i = 0; i < items_.size(); ++i) {
-    if (items_[i].kind == ItemKind::Action && items_[i].rect.contains(x, y)) {
-      nextHover = static_cast<int>(i);
-      break;
-    }
-  }
-  if (nextHover != hoveredIdx_) {
-    hoveredIdx_ = nextHover;
-    wl_.setCursor(nextHover >= 0 ? CursorKind::Pointer : CursorKind::Default);
-    surface_.requestFrame();
-  }
-}
-
-void ContextMenu::handleButton(uint32_t button, bool pressed, double x,
-                               double y) {
-  handleMotion(x, y);
-  if (button != BTN_LEFT)
-    return;
-  if (pressed) {
-    pressedIdx_ = hoveredIdx_;
-    surface_.requestFrame();
-    return;
-  }
-  int idx = pressedIdx_;
-  pressedIdx_ = -1;
-  if (idx >= 0 && idx == hoveredIdx_ && idx < static_cast<int>(items_.size())) {
-    auto cb = items_[idx].onClick;
-    if (cb)
-      cb();
-  } else {
-    surface_.requestFrame();
-  }
 }
 
 void ContextMenu::launchFolderPicker() {
@@ -544,6 +521,21 @@ void ContextMenu::launchFolderPicker() {
   pickerPipeFd_ = pfd[0];
   pickerPid_ = pid;
   pickerBuf_.clear();
+  pickerWatch_ = wl_.watchFd(pickerPipeFd_, POLLIN | POLLHUP,
+                             [this](int, short) {
+                               pollFolderPicker(lcore::steadyNowMs());
+                             });
+}
+
+void ContextMenu::closePickerPipe() {
+  if (pickerWatch_ != 0) {
+    wl_.unwatchFd(pickerWatch_);
+    pickerWatch_ = 0;
+  }
+  if (pickerPipeFd_ >= 0) {
+    close(pickerPipeFd_);
+    pickerPipeFd_ = -1;
+  }
 }
 
 void ContextMenu::pollFolderPicker(uint64_t nowMs) {
@@ -553,10 +545,9 @@ void ContextMenu::pollFolderPicker(uint64_t nowMs) {
   while (true) {
     ssize_t n = read(pickerPipeFd_, buf, sizeof(buf));
     if (n > 0) {
-      pickerBuf_.append(buf, n);
+      pickerBuf_.append(buf, static_cast<size_t>(n));
     } else if (n == 0) {
-      close(pickerPipeFd_);
-      pickerPipeFd_ = -1;
+      closePickerPipe();
       if (pickerPid_ > 0) {
         int st = 0;
         waitpid(pickerPid_, &st, WNOHANG);

@@ -133,11 +133,22 @@ void ConfigManager::loadSharedAppearance() {
   }
 }
 
+ltk::ThemeOptions ConfigManager::themeOptions() const {
+  ltk::ThemeOptions opts;
+  opts.extraBackgroundTint = config_.extraBackgroundTint;
+  opts.transparencyEnable = config_.transparencyEnable;
+  opts.transparencyAutomatic = config_.transparencyAutomatic;
+  opts.backgroundTransparency = config_.backgroundTransparency;
+  opts.contentTransparency = config_.contentTransparency;
+  opts.fontMain = config_.fontMain.empty() ? "Google Sans Flex" : config_.fontMain;
+  return opts;
+}
+
 void ConfigManager::reloadConfig() {
   loadSharedAppearance();
   std::ifstream ifs(configFilePath_);
   if (!ifs.is_open()) {
-    theme_.recomputeColors(config_);
+    theme_.recomputeDerived(themeOptions());
     return;
   }
 
@@ -187,7 +198,7 @@ void ConfigManager::reloadConfig() {
               << "\n";
   }
 
-  theme_.recomputeColors(config_);
+  theme_.recomputeDerived(themeOptions());
 }
 
 void ConfigManager::saveNow() {
@@ -224,30 +235,16 @@ void ConfigManager::saveNow() {
 }
 
 void ConfigManager::reloadTheme() {
-  std::ifstream ifs(colorsFilePath_);
-  if (!ifs.is_open()) {
+  std::error_code ec;
+  std::string path;
+  if (!colorsFilePath_.empty() && fs::exists(colorsFilePath_, ec)) {
+    path = colorsFilePath_;
+  } else {
     std::string fallback = stateDir() + "/user/generated/colors.json";
-    if (fallback != colorsFilePath_) {
-      ifs.open(fallback);
-    }
+    if (fs::exists(fallback, ec))
+      path = std::move(fallback);
   }
-  if (ifs.is_open()) {
-    try {
-      json j = json::parse(ifs);
-      if (j.is_object()) {
-        for (auto it = j.begin(); it != j.end(); ++it) {
-          if (it.value().is_string()) {
-            lui::applyMaterialColor(theme_.m3, it.key(),
-                                    it.value().get<std::string>());
-          }
-        }
-      }
-    } catch (const std::exception &e) {
-      std::cerr << "[ConfigManager] Failed to parse colors.json: " << e.what()
-                << "\n";
-    }
-  }
-  theme_.recomputeColors(config_);
+  theme_ = ltk::Theme::loadFromColorsJson(path, themeOptions());
 }
 
 } // namespace ldock

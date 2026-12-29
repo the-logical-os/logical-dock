@@ -21,7 +21,8 @@ public:
 
   const DockConfig &config() const { return config_; }
   DockConfig &mutableConfig() { return config_; }
-  const DockTheme &theme() const { return theme_; }
+  const ltk::Theme &theme() const { return theme_; }
+  ltk::ThemeOptions themeOptions() const;
 
   void scheduleSave(uint64_t nowMs);
   void saveNow();
@@ -40,7 +41,7 @@ private:
   void loadSharedAppearance();
 
   DockConfig config_;
-  DockTheme theme_;
+  ltk::Theme theme_ = ltk::Theme::dark();
 
   std::string logicalDirPath_;
   std::string systemFilePath_;

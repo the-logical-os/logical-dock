@@ -10,7 +10,8 @@
 #include "ui/ContextMenu.hpp"
 #include "ui/FolderPopup.hpp"
 #include "ui/PreviewPopup.hpp"
-#include "wayland/WaylandApp.hpp"
+
+#include <logical-toolkit/SurfaceHost.hpp>
 
 #include <climits>
 #include <memory>
@@ -22,10 +23,11 @@ namespace ldock::ui {
 
 class DockWindow {
 public:
-  DockWindow(WaylandApp &wl, ConfigManager &cfg, IconTheme &icons,
-             DesktopEntries &desktop, TaskbarApps &taskbar,
-             HyprlandClient &hypr, ProgressTracker &progress,
-             OutputInfo *output);
+  DockWindow(ltk::wayland::AppLoop &wl,
+             ltk::wayland::ForeignToplevelManager &toplevels,
+             ConfigManager &cfg, IconTheme &icons, DesktopEntries &desktop,
+             TaskbarApps &taskbar, HyprlandClient &hypr,
+             ProgressTracker &progress, ltk::wayland::OutputInfo *output);
   ~DockWindow();
 
   wl_output *wlOutput() const { return output_ ? output_->output : nullptr; }
@@ -42,6 +44,28 @@ public:
   void tick(uint64_t nowMs);
   uint64_t nextWakeupMs(uint64_t nowMs) const;
   void requestRedraw();
+  void setPinned(bool pinned);
+  void togglePinned();
+
+  std::function<void()> onRequestModelRebuild;
+
+  struct SnapshotItem {
+    std::string appId;
+    std::string iconName;
+    int windowCount = 0;
+    bool active = false;
+    bool isFolder = false;
+    bool isSeparator = false;
+    ProgressInfo progress{};
+  };
+
+  // Pure declarative dock strip builder shared with offscreen snapshot tests.
+  static void buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
+                                IconTheme &icons,
+                                const std::vector<SnapshotItem> &items,
+                                bool pinned, int hoveredIndex,
+                                const std::string &tooltipText,
+                                double tooltipCenterOffset);
 
 private:
   struct ButtonAnimState {
@@ -49,33 +73,23 @@ private:
     AnimValue entranceY{40.0};
     AnimValue entranceOpacity{0.0};
     AnimValue entranceScale{0.88};
-    AnimValue shiftX{0.0};
+    SpringValue shiftX{0.0};
     AnimValue iconY{0.0};
     AnimValue iconScale{1.0};
-    AnimValue progressWidth{0.0};
+    SpringValue progressWidth{0.0};
     ProgressInfo lastProgress{};
     AnimValue rippleRadius{0.0};
     AnimValue rippleOpacity{0.0};
     double rippleCenterX = 0.0;
     double rippleCenterY = 0.0;
-    int popPhase = 0; // 0=idle, 1=popUp/jelly1, 2=popDown/jelly2, 3=jelly3
+    int popPhase = 0;
     int lastFocused = -1;
-
-    // Bottom indicator animations (unscaled base units, multiplied by
-    // dockScale() on render)
-    bool indicatorInitialized = false;
-    AnimValue dotWidth[3]{AnimValue{0.0}, AnimValue{0.0}, AnimValue{0.0}};
-    AnimValue dotActive[3]{AnimValue{0.0}, AnimValue{0.0}, AnimValue{0.0}};
-    int prevDotCount = 0;
-    AnimValue squircleDotSize{4.0};
-    AnimValue squircleDotActive{0.0};
-    AnimValue folderBarWidth{0.0};
   };
 
   struct LayoutSlot {
     enum class Kind { Pin, DockResizeSep, Apps, Search, AppEntry };
     Kind kind = Kind::AppEntry;
-    int dockEntryIndex = -1; // index into taskbar_.dockEntries()
+    int dockEntryIndex = -1;
     TaskbarAppEntry entry;
     Rect rect;
     double baseX = 0.0;
@@ -93,19 +107,18 @@ private:
                     bool useTargetWidths = false) const;
   ButtonAnimState &animForKey(const std::string &key, int index,
                               uint64_t nowMs);
-  void syncIndicatorAnimations(uint64_t nowMs);
   bool syncProgressAnimations(uint64_t nowMs);
-  void syncAppsExtraWidth(uint64_t nowMs, double durationMs = 200.0,
-                          EasingType easing = EasingType::ExpressiveEffects);
+  void syncAppsExtraWidth(uint64_t nowMs);
   void updateTooltipState(uint64_t nowMs);
+  void setDesiredCursor(ltk::wayland::CursorKind kind);
+  void rebuildModelFromToplevels(uint64_t nowMs);
   double popupAnchorYFromBottom(bool refreshOffset = false);
 
-  void renderDock(cairo_t *cr, int w, int h);
-  void renderDragOverlay(cairo_t *cr, int w, int h);
+  void buildDockUi(ltk::UiContext &ui);
+  void buildDragOverlayUi(ltk::UiContext &ui);
   void updateDragOverlaySurface(bool forceRedraw = false);
   void updateInputRegionAndExclusiveZone();
 
-  void handlePointerEnter(double x, double y);
   void handlePointerLeave();
   void handlePointerMotion(double x, double y);
   void handlePointerButton(uint32_t button, bool pressed, double x, double y);
@@ -131,7 +144,8 @@ private:
   std::string resolveIconForEntry(const TaskbarAppEntry &entry) const;
   std::string tooltipForSlot(const LayoutSlot &slot) const;
 
-  WaylandApp &wl_;
+  ltk::wayland::AppLoop &wl_;
+  ltk::wayland::ForeignToplevelManager &toplevels_;
   ConfigManager &cfg_;
   IconTheme &icons_;
   DesktopEntries &desktop_;
@@ -139,10 +153,12 @@ private:
   HyprlandClient &hypr_;
   ProgressTracker &progress_;
 
-  OutputInfo *output_ = nullptr;
+  ltk::wayland::OutputInfo *output_ = nullptr;
   std::string outputName_;
-  LayerSurface dockSurface_;
-  LayerSurface dragOverlaySurface_;
+  ltk::wayland::LayerSurface dockSurface_;
+  ltk::SurfaceHost dockHost_;
+  ltk::wayland::LayerSurface dragOverlaySurface_;
+  ltk::SurfaceHost dragOverlayHost_;
   int targetDockSurfW_ = 0;
   int targetDockSurfH_ = 0;
 
@@ -150,18 +166,17 @@ private:
   ContextMenu contextMenu_;
   FolderPopup folderPopup_;
 
-  // Dock state
   bool pinned_ = false;
   bool dockHovered_ = false;
   bool isResizingDock_ = false;
+  ltk::wayland::CursorKind desiredCursor_ = ltk::wayland::CursorKind::Default;
   double dragDockHeight_ = 56.0;
   double resizeStartDistFromBottom_ = 0.0;
   double resizeStartDockHeight_ = 56.0;
-  AnimValue effectiveHeightAnim_{56.0};
-  AnimValue bottomMarginAnim_{0.0};
-  AnimValue searchWidthAnim_{146.0};
-  AnimValue appsExtraWidthAnim_{0.0};
-  AnimValue pinHeightAnim_{35.0};
+  SpringValue effectiveHeightAnim_{56.0};
+  SpringValue bottomMarginAnim_{0.0};
+  SpringValue searchWidthAnim_{146.0};
+  SpringValue appsExtraWidthAnim_{0.0};
 
   double pointerX_ = -1.0;
   double pointerY_ = -1.0;
@@ -173,24 +188,20 @@ private:
   std::string pressedKey_;
   int hoveredDockIndex_ = -999;
 
-  // Tooltip state (StyledToolTipContent replication)
   std::string tooltipSlotKey_;
   std::string tooltipText_;
   double tooltipCenterX_ = 0.0;
-  AnimValue tooltipProgress_{0.0};
+  SpringValue tooltipProgress_{0.0};
 
-  // Startup stagger
   uint64_t startupMs_ = 0;
   bool startupStaggerActive_ = true;
 
-  // Search/control button hover/press state
   bool searchHovered_ = false;
   bool searchPressed_ = false;
   bool sepHovered_ = false;
   bool pinHovered_ = false;
   bool pinPressed_ = false;
 
-  // 2D Drag-and-drop reorder / unpin state
   bool isDraggingApp_ = false;
   std::string draggingAppId_;
   int dragSourceIndex_ = -1;
@@ -212,18 +223,19 @@ private:
   bool dragPoofActive_ = false;
   bool dragSnapActive_ = false;
   bool snapCommitPending_ = false;
-  AnimValue dragSnapX_{0.0};
-  AnimValue dragSnapY_{0.0};
+  SpringValue dragSnapX_{0.0};
+  SpringValue dragSnapY_{0.0};
   AnimValue poofScale_{1.0};
   AnimValue poofOpacity_{1.0};
 
-  // External folder/file DnD state
   bool dndHoveringDock_ = false;
   bool externalFolderDragActive_ = false;
   std::string externalFolderCandidatePath_;
   int externalFolderInsertIndex_ = -1;
-  AnimValue folderPlaceholderX_{0.0};
-  AnimValue folderPlaceholderOpacity_{0.0};
+  double dndX_ = 0.0;
+  double dndY_ = 0.0;
+  SpringValue folderPlaceholderX_{0.0};
+  SpringValue folderPlaceholderOpacity_{0.0};
   uint64_t dndActivateDueMs_ = 0;
   int dndActivateSlotIdx_ = -999;
 
@@ -233,8 +245,7 @@ private:
   int cachedSurfBottomOffset_ = 0;
 
   static constexpr double kDockElevation = 8.0;
-  static constexpr double kSurfaceTopExtra =
-      52.0; // room for PopupToolTip above dock
+  static constexpr double kSurfaceTopExtra = 52.0;
   static constexpr int kDragOverlaySize = 112;
 };
 
