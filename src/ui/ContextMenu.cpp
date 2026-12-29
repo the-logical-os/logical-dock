@@ -403,10 +403,10 @@ void ContextMenu::render(cairo_t *cr, int /*w*/, int h) {
     cairo_push_group(cr);
 
   if (curBgH > 10.0) {
-    drawSoftShadow(cr, bgX, bgY, menuW_, curBgH, theme.windowRounding,
+    ldock::ui::drawSoftShadow(cr, bgX, bgY, menuW_, curBgH, theme.windowRounding,
                    theme.colors.colShadow, 7.0, 2.0);
   }
-  drawRoundedRect(cr, bgX, bgY, menuW_, curBgH, theme.windowRounding,
+  ldock::ui::drawRoundedRect(cr, bgX, bgY, menuW_, curBgH, theme.windowRounding,
                   theme.colors.colLayer0, theme.colors.colLayer0Border, 1.0);
 
   cairo_save(cr);
@@ -422,7 +422,7 @@ void ContextMenu::render(cairo_t *cr, int /*w*/, int h) {
     if (it.kind == ItemKind::Separator) {
       double sy = it.rect.y + it.rect.h * 0.5;
       Color lineCol = Color::transparentize(theme.colors.colSubtext, 0.75);
-      setColor(cr, lineCol);
+      ldock::ui::setColor(cr, lineCol);
       cairo_set_line_width(cr, 1.0);
       cairo_move_to(cr, it.rect.x, sy);
       cairo_line_to(cr, it.rect.x + it.rect.w, sy);
@@ -439,11 +439,11 @@ void ContextMenu::render(cairo_t *cr, int /*w*/, int h) {
     bool isHover = (static_cast<int>(i) == hoveredIdx_);
     bool isPress = (static_cast<int>(i) == pressedIdx_);
     if (isPress) {
-      drawRoundedRect(cr, it.rect.x, it.rect.y, it.rect.w, it.rect.h,
+      ldock::ui::drawRoundedRect(cr, it.rect.x, it.rect.y, it.rect.w, it.rect.h,
                       theme.windowRounding - pad,
                       Color::transparentize(theme.colors.colOnLayer0, 0.86));
     } else if (isHover) {
-      drawRoundedRect(cr, it.rect.x, it.rect.y, it.rect.w, it.rect.h,
+      ldock::ui::drawRoundedRect(cr, it.rect.x, it.rect.y, it.rect.w, it.rect.h,
                       theme.windowRounding - pad,
                       Color::transparentize(theme.colors.colOnLayer0, 0.92));
     }
@@ -459,11 +459,11 @@ void ContextMenu::render(cairo_t *cr, int /*w*/, int h) {
         drawSurfaceScaled(cr, surf, iconCenterX - 9.0, iconCenterY - 9.0, 18.0,
                           18.0);
       } else {
-        drawMaterialSymbol(cr, "play_arrow", 18.0, fg, iconCenterX,
+        ldock::ui::drawMaterialSymbol(cr, "play_arrow", 18.0, fg, iconCenterX,
                            iconCenterY);
       }
     } else if (!it.materialIcon.empty()) {
-      drawMaterialSymbol(cr, it.materialIcon, 18.0, fg, iconCenterX,
+      ldock::ui::drawMaterialSymbol(cr, it.materialIcon, 18.0, fg, iconCenterX,
                          iconCenterY);
     }
 

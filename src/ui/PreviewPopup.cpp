@@ -342,9 +342,9 @@ void PreviewPopup::render(cairo_t *cr, int w, int h) {
   if (useGroup)
     cairo_push_group(cr);
 
-  drawSoftShadow(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal,
+  ldock::ui::drawSoftShadow(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal,
                  theme.colors.colShadow, 7.0, 2.0);
-  drawRoundedRect(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal,
+  ldock::ui::drawRoundedRect(cr, bgX, bgY, drawBgW, drawBgH, theme.roundingNormal,
                   theme.m3.m3surfaceContainer, theme.colors.colLayer0Border,
                   1.0);
 
@@ -360,7 +360,7 @@ void PreviewPopup::render(cairo_t *cr, int w, int h) {
     const auto &c = cards[i];
     bool isCardHover = (static_cast<int>(i) == hoveredCard_);
     if (isCardHover) {
-      drawRoundedRect(cr, c.cardRect.x, c.cardRect.y, c.cardRect.w,
+      ldock::ui::drawRoundedRect(cr, c.cardRect.x, c.cardRect.y, c.cardRect.w,
                       c.cardRect.h, theme.roundingSmall,
                       Color::transparentize(theme.colors.colOnLayer0, 0.93));
     }
@@ -373,11 +373,11 @@ void PreviewPopup::render(cairo_t *cr, int w, int h) {
 
     bool isCloseHover = (static_cast<int>(i) == hoveredClose_);
     if (isCloseHover) {
-      drawRoundedRect(cr, c.closeRect.x + 2, c.closeRect.y + 2,
+      ldock::ui::drawRoundedRect(cr, c.closeRect.x + 2, c.closeRect.y + 2,
                       c.closeRect.w - 4, c.closeRect.h - 4, 13.0,
                       Color::transparentize(theme.colors.colOnLayer0, 0.88));
     }
-    drawMaterialSymbol(cr, "close", theme.fontNormal, theme.m3.m3onSurface,
+    ldock::ui::drawMaterialSymbol(cr, "close", theme.fontNormal, theme.m3.m3onSurface,
                        c.closeRect.x + c.closeRect.w * 0.5,
                        c.closeRect.y + c.closeRect.h * 0.5);
 
@@ -387,7 +387,7 @@ void PreviewPopup::render(cairo_t *cr, int w, int h) {
       drawSurfaceScaled(cr, cap, c.thumbRect.x, c.thumbRect.y, c.thumbRect.w,
                         c.thumbRect.h, theme.roundingSmall);
     } else {
-      drawRoundedRect(cr, c.thumbRect.x, c.thumbRect.y, c.thumbRect.w,
+      ldock::ui::drawRoundedRect(cr, c.thumbRect.x, c.thumbRect.y, c.thumbRect.w,
                       c.thumbRect.h, theme.roundingSmall,
                       theme.colors.colLayer1);
       std::string iconName =

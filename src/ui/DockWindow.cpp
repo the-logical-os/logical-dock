@@ -1101,9 +1101,9 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
 
   // Dock shadow + background pill
   double bgRadius = theme.roundingLarge * scale;
-  drawSoftShadow(cr, bgX, bgY, bgW, bgH, bgRadius, theme.colors.colShadow, 7.0,
+  ldock::ui::drawSoftShadow(cr, bgX, bgY, bgW, bgH, bgRadius, theme.colors.colShadow, 7.0,
                  2.0);
-  drawRoundedRect(cr, bgX, bgY, bgW, bgH, bgRadius, theme.colors.colLayer0,
+  ldock::ui::drawRoundedRect(cr, bgX, bgY, bgW, bgH, bgRadius, theme.colors.colLayer0,
                   theme.colors.colLayer0Border, 1.0);
 
   // External folder drop placeholder
@@ -1121,11 +1121,11 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
     cairo_translate(cr, px + pw * 0.5, py + ph * 0.5);
     cairo_scale(cr, sc, sc);
     cairo_translate(cr, -(px + pw * 0.5), -(py + ph * 0.5));
-    drawRoundedRect(
+    ldock::ui::drawRoundedRect(
         cr, px, py, pw, ph, pr,
         Color::transparentize(theme.colors.colPrimary, 1.0 - 0.15 * phOp),
         Color::transparentize(theme.colors.colPrimary, 1.0 - 0.65 * phOp), 1.5);
-    drawMaterialSymbol(cr, "create_new_folder", 20.0 * scale,
+    ldock::ui::drawMaterialSymbol(cr, "create_new_folder", 20.0 * scale,
                        theme.colors.colPrimary.withAlpha(phOp), px + pw * 0.5,
                        py + ph * 0.5);
     cairo_restore(cr);
@@ -1154,10 +1154,10 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
       bg = bg.withAlpha(bg.a * op);
       double r =
           (pinPressed_ ? theme.roundingSmall : theme.roundingNormal) * scale;
-      drawRoundedRect(cr, s.rect.x, s.rect.y, s.rect.w, s.rect.h, r, bg);
+      ldock::ui::drawRoundedRect(cr, s.rect.x, s.rect.y, s.rect.w, s.rect.h, r, bg);
       Color fg = (pinned_ ? theme.m3.m3onPrimary : theme.colors.colOnLayer0)
                      .withAlpha(op);
-      drawMaterialSymbol(cr, "keep", theme.fontLarger * scale, fg,
+      ldock::ui::drawMaterialSymbol(cr, "keep", theme.fontLarger * scale, fg,
                          s.rect.x + s.rect.w * 0.5, s.rect.y + s.rect.h * 0.5);
       cairo_restore(cr);
       continue;
@@ -1168,7 +1168,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
       double lw = active ? 2.0 : 1.0;
       Color lc =
           active ? theme.colors.colPrimary : theme.colors.colOutlineVariant;
-      drawRoundedRect(cr, s.rect.x + (s.rect.w - lw) * 0.5, s.rect.y, lw,
+      ldock::ui::drawRoundedRect(cr, s.rect.x + (s.rect.w - lw) * 0.5, s.rect.y, lw,
                       s.rect.h, lw * 0.5, lc);
       continue;
     }
@@ -1202,21 +1202,21 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
         double br =
             squircle ? squircleRadius : (theme.roundingVerySmall * scale);
         if (squircle) {
-          drawRoundedRect(cr, bx, by2, bw, bw, br,
+          ldock::ui::drawRoundedRect(cr, bx, by2, bw, bw, br,
                           Color::transparentize(theme.colors.colOnLayer0, 0.90),
                           Color::transparentize(theme.colors.colOnLayer0, 0.89),
                           1.0);
           if (searchHovered_) {
-            drawRoundedRect(
+            ldock::ui::drawRoundedRect(
                 cr, bx, by2, bw, bw, br,
                 Color::transparentize(theme.colors.colOnLayer0, 0.92));
           }
         } else if (searchHovered_) {
-          drawRoundedRect(
+          ldock::ui::drawRoundedRect(
               cr, bx, by2, bw, bw, br,
               Color::transparentize(theme.colors.colOnLayer0, 0.92));
         }
-        drawMaterialSymbol(cr, "search", tileSize * (squircle ? 0.52 : 0.57),
+        ldock::ui::drawMaterialSymbol(cr, "search", tileSize * (squircle ? 0.52 : 0.57),
                            theme.colors.colOnLayer0, bx + bw * 0.5,
                            by2 + bw * 0.5);
       } else if (cfg.searchStyle == "pill" || cfg.searchStyle == "input") {
@@ -1237,8 +1237,8 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
             searchHovered_
                 ? Color::transparentize(theme.colors.colPrimary, 0.55)
                 : Color::transparentize(theme.colors.colLayer0Border, 0.15);
-        drawRoundedRect(cr, px, py, pw, ph, pr, bg, border, 1.0);
-        drawMaterialSymbol(cr, "search", 18.0 * scale, theme.colors.colOnLayer0,
+        ldock::ui::drawRoundedRect(cr, px, py, pw, ph, pr, bg, border, 1.0);
+        ldock::ui::drawMaterialSymbol(cr, "search", 18.0 * scale, theme.colors.colOnLayer0,
                            px + 12.0 * scale + 9.0 * scale, py + ph * 0.5);
         drawText(cr, "Search", theme.fontMain, theme.fontSmall * scale,
                  theme.colors.colSubtext, px + 38.0 * scale, py,
@@ -1257,7 +1257,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
       double sepMargin = 5.0 * scale + theme.roundingNormal * scale;
       double sy = s.rect.y + sepMargin;
       double sh = std::max(8.0, s.rect.h - sepMargin * 2.0);
-      drawRoundedRect(cr, s.rect.x + (s.rect.w - 1.0) * 0.5, sy, 1.0, sh, 0.5,
+      ldock::ui::drawRoundedRect(cr, s.rect.x + (s.rect.w - 1.0) * 0.5, sy, 1.0, sh, 0.5,
                       theme.colors.colOutlineVariant);
       continue;
     }
@@ -1309,7 +1309,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
     double bgR = squircle ? squircleRadius : (theme.roundingVerySmall * scale);
 
     if (!squircle && (isHovered || isFolderOpen)) {
-      drawRoundedRect(cr, bx, bgRectY, bw, bgRectH, bgR,
+      ldock::ui::drawRoundedRect(cr, bx, bgRectY, bw, bgRectH, bgR,
                       Color::transparentize(theme.colors.colOnLayer0, 0.92));
     }
     if (!squircle && st.rippleOpacity.value() > 0.005) {
@@ -1317,7 +1317,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
       roundedRectPath(cr, bx, bgRectY, bw, bgRectH, bgR);
       cairo_clip(cr);
       Color rc = Color::transparentize(theme.colors.colOnLayer0, 0.88);
-      setColor(cr, rc, st.rippleOpacity.value());
+      ldock::ui::setColor(cr, rc, st.rippleOpacity.value());
       cairo_arc(cr, bx + st.rippleCenterX, by + st.rippleCenterY,
                 st.rippleRadius.value(), 0, 6.28318530718);
       cairo_fill(cr);
@@ -1349,7 +1349,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
 
       // Ambient blurred icon backdrop
       if (isApps) {
-        drawRoundedRect(cr, tileX, tileY, tileW, tileH, 0.0,
+        ldock::ui::drawRoundedRect(cr, tileX, tileY, tileW, tileH, 0.0,
                         theme.colors.colPrimary.withAlpha(0.28));
       } else if (auto *bd = icons_.getSquircleBackdropSurface(
                      iconName, static_cast<int>(std::round(tileW)))) {
@@ -1357,18 +1357,18 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
       }
 
       // 10% translucent base
-      drawRoundedRect(cr, tileX, tileY, tileW, tileH, 0.0,
+      ldock::ui::drawRoundedRect(cr, tileX, tileY, tileW, tileH, 0.0,
                       Color::transparentize(theme.colors.colOnLayer0, 0.90));
 
       if (isHovered) {
-        drawRoundedRect(cr, tileX, tileY, tileW, tileH, 0.0,
+        ldock::ui::drawRoundedRect(cr, tileX, tileY, tileW, tileH, 0.0,
                         Color::transparentize(theme.colors.colOnLayer0, 0.92));
       }
 
       // Squircle ripple
       if (st.rippleOpacity.value() > 0.005) {
         Color rc = Color::transparentize(theme.colors.colOnLayer0, 0.88);
-        setColor(cr, rc, st.rippleOpacity.value());
+        ldock::ui::setColor(cr, rc, st.rippleOpacity.value());
         cairo_arc(cr, tileX + (st.rippleCenterX - (bw - tileW) * 0.5),
                   tileY + (st.rippleCenterY - (bh - tileH) * 0.5),
                   st.rippleRadius.value(), 0, 6.28318530718);
@@ -1380,7 +1380,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
       Color brCol = isFolderOpen
                         ? theme.colors.colPrimary
                         : Color::transparentize(theme.colors.colOnLayer0, 0.89);
-      drawRoundedRect(cr, tileX, tileY, tileW, tileH, squircleRadius,
+      ldock::ui::drawRoundedRect(cr, tileX, tileY, tileW, tileH, squircleRadius,
                       Color{0, 0, 0, 0}, brCol, isFolderOpen ? 1.5 : 1.0);
     }
 
@@ -1389,7 +1389,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
     double fgX = tileCX - fgSize * 0.5;
     double fgY = tileCY - fgSize * 0.5;
     if (isApps) {
-      drawMaterialSymbol(cr, "apps", tileSize * (squircle ? 0.57 : 0.52),
+      ldock::ui::drawMaterialSymbol(cr, "apps", tileSize * (squircle ? 0.57 : 0.52),
                          theme.colors.colOnLayer0, tileCX, tileCY);
     } else {
       int reqPx = std::max(16, static_cast<int>(std::round(fgSize)));
@@ -1420,21 +1420,21 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
         double ty = indCY - th * 0.5;
         cairo_save(cr);
         roundedRectPath(cr, tx, ty, tw, th, th * 0.5);
-        setColor(cr, theme.colors.colLayer2);
+        ldock::ui::setColor(cr, theme.colors.colLayer2);
         cairo_fill_preserve(cr);
         cairo_clip(cr);
 
         if (!pi.indeterminate && pi.progress >= 0.0) {
           double fw =
               std::max(th, tw * std::clamp(st.progressWidth.value(), 0.0, 1.0));
-          drawRoundedRect(cr, tx, ty, fw, th, th * 0.5,
+          ldock::ui::drawRoundedRect(cr, tx, ty, fw, th, th * 0.5,
                           theme.colors.colPrimary);
         } else {
           double rw = 10.0 * scale;
           double phase = static_cast<double>(now % 900) / 900.0;
           double k = evalEasing(EasingType::InOutSine, phase);
           double rx = tx - rw + (tw + rw) * k;
-          drawRoundedRect(cr, rx, ty, rw, th, th * 0.5,
+          ldock::ui::drawRoundedRect(cr, rx, ty, rw, th, th * 0.5,
                           theme.colors.colPrimary);
         }
         cairo_restore(cr);
@@ -1445,7 +1445,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
               Color::mix(theme.colors.colPrimary,
                          Color::transparentize(theme.colors.colOnLayer0, 0.35),
                          st.squircleDotActive.value());
-          drawRoundedRect(cr, tileCX - ds * 0.5, indCY - ds * 0.5, ds, ds,
+          ldock::ui::drawRoundedRect(cr, tileCX - ds * 0.5, indCY - ds * 0.5, ds, ds,
                           ds * 0.5, dc);
         }
       } else {
@@ -1453,7 +1453,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
           double fw = st.folderBarWidth.value() * scale;
           if (fw > 0.2) {
             double fh = 3.0 * scale;
-            drawRoundedRect(cr, tileCX - fw * 0.5, indCY - fh * 0.5, fw, fh,
+            ldock::ui::drawRoundedRect(cr, tileCX - fw * 0.5, indCY - fh * 0.5, fw, fh,
                             fh * 0.5, theme.colors.colPrimary);
           }
         } else {
@@ -1498,7 +1498,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
               dc.a *= alphaScale;
               double w = ws[k];
               double r = std::min(dh * 0.5, w * 0.5);
-              drawRoundedRect(cr, dx, indCY - dh * 0.5, w, dh, r, dc);
+              ldock::ui::drawRoundedRect(cr, dx, indCY - dh * 0.5, w, dh, r, dc);
               if (k + 1 < visCount)
                 dx += w + gaps[k];
             }
@@ -1540,7 +1540,7 @@ void DockWindow::renderDock(cairo_t *cr, int /*w*/, int /*h*/) {
         cairo_clip(cr);
         cairo_push_group(cr);
       }
-      drawRoundedRect(cr, px, py, curW, curH, r, theme.colors.colTooltip);
+      ldock::ui::drawRoundedRect(cr, px, py, curW, curH, r, theme.colors.colTooltip);
       cairo_save(cr);
       roundedRectPath(cr, px, py, curW, curH, r);
       cairo_clip(cr);
@@ -1642,7 +1642,7 @@ void DockWindow::renderDragOverlay(cairo_t *cr, int w, int h) {
     roundedRectPath(cr, x, y, tileSize, tileSize, squircleRadius);
     cairo_clip(cr);
     if (dragOutsideIsApps_) {
-      drawRoundedRect(cr, x, y, tileSize, tileSize, 0.0,
+      ldock::ui::drawRoundedRect(cr, x, y, tileSize, tileSize, 0.0,
                       theme.colors.colPrimary.withAlpha(0.28));
     } else if (!dragOutsideIconName_.empty()) {
       if (auto *bd = icons_.getSquircleBackdropSurface(
@@ -1650,10 +1650,10 @@ void DockWindow::renderDragOverlay(cairo_t *cr, int w, int h) {
         drawSurfaceScaled(cr, bd, x, y, tileSize, tileSize);
       }
     }
-    drawRoundedRect(cr, x, y, tileSize, tileSize, 0.0,
+    ldock::ui::drawRoundedRect(cr, x, y, tileSize, tileSize, 0.0,
                     Color::transparentize(theme.colors.colOnLayer0, 0.90));
     cairo_restore(cr);
-    drawRoundedRect(cr, x, y, tileSize, tileSize, squircleRadius,
+    ldock::ui::drawRoundedRect(cr, x, y, tileSize, tileSize, squircleRadius,
                     Color{0, 0, 0, 0},
                     Color::transparentize(theme.colors.colOnLayer0, 0.89), 1.0);
   }
@@ -1661,7 +1661,7 @@ void DockWindow::renderDragOverlay(cairo_t *cr, int w, int h) {
   double ix = cx - iconSize * 0.5;
   double iy = cy - iconSize * 0.5;
   if (dragOutsideIsApps_) {
-    drawMaterialSymbol(cr, "apps", squircle ? 24.0 : 22.0,
+    ldock::ui::drawMaterialSymbol(cr, "apps", squircle ? 24.0 : 22.0,
                        theme.colors.colOnLayer0, cx, cy);
   } else if (!dragOutsideIconName_.empty()) {
     int px = static_cast<int>(iconSize);
@@ -1677,9 +1677,9 @@ void DockWindow::renderDragOverlay(cairo_t *cr, int w, int h) {
   if (dragOutsideCanRemove_ && !dragPoofActive_) {
     double bx = x + tileSize - 13.0;
     double by = y + tileSize - 13.0;
-    drawRoundedRect(cr, bx, by, 18.0, 18.0, 9.0, theme.m3.m3error,
+    ldock::ui::drawRoundedRect(cr, bx, by, 18.0, 18.0, 9.0, theme.m3.m3error,
                     theme.colors.colLayer0, 1.5);
-    drawMaterialSymbol(cr, "delete", 12.0, theme.m3.m3onError, bx + 9.0,
+    ldock::ui::drawMaterialSymbol(cr, "delete", 12.0, theme.m3.m3onError, bx + 9.0,
                        by + 9.0);
   }
 

@@ -223,45 +223,6 @@ void ConfigManager::saveNow() {
   lcore::atomicWriteFile(configFilePath_, dockObj.dump(4) + "\n", 0644);
 }
 
-void ConfigManager::updateThemeColor(const std::string &k,
-                                     const std::string &hexVal) {
-  Color c = Color::fromHex(hexVal);
-  if (k == "background")
-    theme_.m3.m3background = c;
-  else if (k == "on_background")
-    theme_.m3.m3onBackground = c;
-  else if (k == "surface_container_low")
-    theme_.m3.m3surfaceContainerLow = c;
-  else if (k == "surface_container")
-    theme_.m3.m3surfaceContainer = c;
-  else if (k == "on_surface")
-    theme_.m3.m3onSurface = c;
-  else if (k == "on_surface_variant")
-    theme_.m3.m3onSurfaceVariant = c;
-  else if (k == "inverse_surface")
-    theme_.m3.m3inverseSurface = c;
-  else if (k == "inverse_on_surface")
-    theme_.m3.m3inverseOnSurface = c;
-  else if (k == "outline")
-    theme_.m3.m3outline = c;
-  else if (k == "outline_variant")
-    theme_.m3.m3outlineVariant = c;
-  else if (k == "shadow")
-    theme_.m3.m3shadow = c;
-  else if (k == "primary")
-    theme_.m3.m3primary = c;
-  else if (k == "on_primary")
-    theme_.m3.m3onPrimary = c;
-  else if (k == "secondary_container")
-    theme_.m3.m3secondaryContainer = c;
-  else if (k == "on_secondary_container")
-    theme_.m3.m3onSecondaryContainer = c;
-  else if (k == "error")
-    theme_.m3.m3error = c;
-  else if (k == "on_error")
-    theme_.m3.m3onError = c;
-}
-
 void ConfigManager::reloadTheme() {
   std::ifstream ifs(colorsFilePath_);
   if (!ifs.is_open()) {
@@ -276,7 +237,8 @@ void ConfigManager::reloadTheme() {
       if (j.is_object()) {
         for (auto it = j.begin(); it != j.end(); ++it) {
           if (it.value().is_string()) {
-            updateThemeColor(it.key(), it.value().get<std::string>());
+            lui::applyMaterialColor(theme_.m3, it.key(),
+                                    it.value().get<std::string>());
           }
         }
       }

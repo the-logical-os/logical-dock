@@ -785,9 +785,9 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
       cairo_set_operator(ccr, CAIRO_OPERATOR_CLEAR);
       cairo_paint(ccr);
       cairo_set_operator(ccr, CAIRO_OPERATOR_OVER);
-      drawSoftShadow(ccr, boxX, boxY, boxW, boxH, theme.windowRounding,
+      ldock::ui::drawSoftShadow(ccr, boxX, boxY, boxW, boxH, theme.windowRounding,
                      theme.colors.colShadow, 8.0, 2.0);
-      drawRoundedRect(ccr, boxX, boxY, boxW, boxH, theme.windowRounding,
+      ldock::ui::drawRoundedRect(ccr, boxX, boxY, boxW, boxH, theme.windowRounding,
                       theme.colors.colLayer0, theme.colors.colLayer0Border,
                       1.0);
       cairo_destroy(ccr);
@@ -799,15 +799,15 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
     cairo_paint(cr);
   } else {
     if (eff > 0.05) {
-      drawSoftShadow(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
+      ldock::ui::drawSoftShadow(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
                      theme.colors.colShadow, 8.0, 2.0);
     }
-    drawRoundedRect(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
+    ldock::ui::drawRoundedRect(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
                     theme.colors.colLayer0, theme.colors.colLayer0Border, 1.0);
   }
 
   if (dndHoverOverPopup_) {
-    drawRoundedRect(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
+    ldock::ui::drawRoundedRect(cr, boxX, boxY, boxW, boxH, theme.windowRounding,
                     Color::transparentize(theme.colors.colPrimary, 0.92),
                     theme.colors.colPrimary, 2.0);
   }
@@ -828,7 +828,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
     drawSurfaceScaled(cr, surf, titleStartX,
                       innerY + (kHeaderHeight - 20.0) * 0.5, 20.0, 20.0);
   } else {
-    drawMaterialSymbol(cr, "folder", 20.0, theme.colors.colPrimary,
+    ldock::ui::drawMaterialSymbol(cr, "folder", 20.0, theme.colors.colPrimary,
                        titleStartX + 10.0, innerY + kHeaderHeight * 0.5, true);
   }
 
@@ -844,13 +844,13 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
     const auto &b = hdrBtns[i];
     bool hov = (static_cast<int>(i) == hoveredHeaderBtn_);
     if (b.active) {
-      drawRoundedRect(cr, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 14.0,
+      ldock::ui::drawRoundedRect(cr, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 14.0,
                       Color::transparentize(theme.colors.colPrimary, 0.85));
     } else if (hov) {
-      drawRoundedRect(cr, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 14.0,
+      ldock::ui::drawRoundedRect(cr, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 14.0,
                       Color::transparentize(theme.colors.colOnLayer0, 0.90));
     }
-    drawMaterialSymbol(cr, b.icon, 17.0,
+    ldock::ui::drawMaterialSymbol(cr, b.icon, 17.0,
                        b.active ? theme.colors.colPrimary
                                 : theme.colors.colOnLayer0,
                        b.rect.x + b.rect.w * 0.5, b.rect.y + b.rect.h * 0.5);
@@ -858,7 +858,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
 
   // Header divider
   double divY = innerY + kHeaderHeight;
-  setColor(cr, Color::transparentize(theme.colors.colSubtext, 0.82));
+  ldock::ui::setColor(cr, Color::transparentize(theme.colors.colSubtext, 0.82));
   cairo_set_line_width(cr, 1.0);
   cairo_move_to(cr, innerX, divY);
   cairo_line_to(cr, innerX + innerW, divY);
@@ -875,7 +875,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
   cairo_clip(cr);
 
   if (items_.empty()) {
-    drawMaterialSymbol(cr, "folder_open", 34.0,
+    ldock::ui::drawMaterialSymbol(cr, "folder_open", 34.0,
                        Color::transparentize(theme.colors.colSubtext, 0.35),
                        bodyX + bodyW * 0.5, bodyY + bodyH * 0.5 - 12.0);
     drawText(cr, "Folder is empty", theme.fontMain, theme.fontSmall,
@@ -900,7 +900,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
       const auto &it = items_[i];
       bool hov = (!hasActionTarget_ && static_cast<int>(i) == hoveredItemIdx_);
       if (hov) {
-        drawRoundedRect(cr, cx + 3.0, cy + 3.0, cellW - 6.0, cellH - 6.0,
+        ldock::ui::drawRoundedRect(cr, cx + 3.0, cy + 3.0, cellW - 6.0, cellH - 6.0,
                         theme.roundingSmall,
                         Color::transparentize(theme.colors.colOnLayer0, 0.90));
       }
@@ -913,17 +913,17 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
         } else if (auto *ic = icons_.getIconSurface("image-x-generic", 44)) {
           drawSurfaceScaled(cr, ic, iconX + 1.0, iconY + 1.0, 44.0, 44.0);
         } else {
-          drawRoundedRect(
+          ldock::ui::drawRoundedRect(
               cr, iconX, iconY, 46.0, 46.0, 8.0,
               Color::transparentize(theme.colors.colOnLayer0, 0.94));
-          drawMaterialSymbol(cr, "image", 24.0, theme.colors.colSubtext,
+          ldock::ui::drawMaterialSymbol(cr, "image", 24.0, theme.colors.colSubtext,
                              iconX + 23.0, iconY + 23.0);
         }
       } else {
         if (auto *ic = icons_.getIconSurface(it.iconName, 44)) {
           drawSurfaceScaled(cr, ic, iconX + 1.0, iconY + 1.0, 44.0, 44.0);
         } else {
-          drawMaterialSymbol(cr, it.isDir ? "folder" : "draft", 38.0,
+          ldock::ui::drawMaterialSymbol(cr, it.isDir ? "folder" : "draft", 38.0,
                              it.isDir ? theme.colors.colPrimary
                                       : theme.colors.colSubtext,
                              iconX + 23.0, iconY + 23.0, it.isDir);
@@ -931,10 +931,10 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
       }
 
       if (it.isDir && hov) {
-        drawRoundedRect(cr, iconX + 30.0, iconY + 30.0, 16.0, 16.0, 8.0,
+        ldock::ui::drawRoundedRect(cr, iconX + 30.0, iconY + 30.0, 16.0, 16.0, 8.0,
                         theme.colors.colLayer2, theme.colors.colLayer0Border,
                         1.0);
-        drawMaterialSymbol(cr, "chevron_right", 12.0, theme.colors.colOnLayer0,
+        ldock::ui::drawMaterialSymbol(cr, "chevron_right", 12.0, theme.colors.colOnLayer0,
                            iconX + 38.0, iconY + 38.0);
       }
 
@@ -958,7 +958,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
       const auto &it = items_[i];
       bool hov = (!hasActionTarget_ && static_cast<int>(i) == hoveredItemIdx_);
       if (hov) {
-        drawRoundedRect(cr, rx, ry, rowW, rowH, theme.roundingSmall,
+        ldock::ui::drawRoundedRect(cr, rx, ry, rowW, rowH, theme.roundingSmall,
                         Color::transparentize(theme.colors.colOnLayer0, 0.90));
       }
 
@@ -970,13 +970,13 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
         } else if (auto *ic = icons_.getIconSurface("image-x-generic", 26)) {
           drawSurfaceScaled(cr, ic, ix + 1.0, iy + 1.0, 26.0, 26.0);
         } else {
-          drawMaterialSymbol(cr, "image", 20.0, theme.colors.colSubtext,
+          ldock::ui::drawMaterialSymbol(cr, "image", 20.0, theme.colors.colSubtext,
                              ix + 14.0, iy + 14.0);
         }
       } else if (auto *ic = icons_.getIconSurface(it.iconName, 26)) {
         drawSurfaceScaled(cr, ic, ix + 1.0, iy + 1.0, 26.0, 26.0);
       } else {
-        drawMaterialSymbol(cr, it.isDir ? "folder" : "draft", 22.0,
+        ldock::ui::drawMaterialSymbol(cr, it.isDir ? "folder" : "draft", 22.0,
                            it.isDir ? theme.colors.colPrimary
                                     : theme.colors.colSubtext,
                            ix + 14.0, iy + 14.0, it.isDir);
@@ -989,7 +989,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
                true);
 
       if (it.isDir) {
-        drawMaterialSymbol(cr, "chevron_right", 18.0, theme.colors.colSubtext,
+        ldock::ui::drawMaterialSymbol(cr, "chevron_right", 18.0, theme.colors.colSubtext,
                            rx + rowW - 14.0, ry + rowH * 0.5);
       } else {
         drawText(cr, it.sizeText, theme.fontMain, theme.fontSmallest,
@@ -1005,20 +1005,20 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
     double contentH = bodyH + mScroll;
     double barH = std::max(24.0, (bodyH / contentH) * (bodyH - 8.0));
     double barY = bodyY + 4.0 + (scrollY_ / mScroll) * (bodyH - 8.0 - barH);
-    drawRoundedRect(cr, bodyX + bodyW - 5.0, barY, 3.0, barH, 1.5,
+    ldock::ui::drawRoundedRect(cr, bodyX + bodyW - 5.0, barY, 3.0, barH, 1.5,
                     Color::transparentize(theme.colors.colOnLayer0, 0.72));
   }
 
   // Inline right-click file action overlay
   if (hasActionTarget_) {
-    drawRoundedRect(cr, bodyX, bodyY, bodyW, bodyH, 0.0,
+    ldock::ui::drawRoundedRect(cr, bodyX, bodyY, bodyW, bodyH, 0.0,
                     Color::transparentize(theme.colors.colLayer0, 0.15));
     auto rows = buildOverlayActions();
     double cardW = std::min(bodyW - 24.0, 240.0);
     double cardH = 32.0 + 5 * 32.0 + 7.0 + 14.0;
     double cardX = bodyX + (bodyW - cardW) * 0.5;
     double cardY = bodyY + (bodyH - cardH) * 0.5;
-    drawRoundedRect(cr, cardX, cardY, cardW, cardH, theme.roundingNormal,
+    ldock::ui::drawRoundedRect(cr, cardX, cardY, cardW, cardH, theme.roundingNormal,
                     theme.colors.colLayer1, theme.colors.colLayer0Border, 1.0);
 
     drawText(cr, actionTarget_.name, theme.fontMain, theme.fontSmall,
@@ -1036,11 +1036,11 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
         Color hc = r.destructive
                        ? Color::transparentize(theme.m3.m3error, 0.85)
                        : Color::transparentize(theme.colors.colOnLayer0, 0.90);
-        drawRoundedRect(cr, r.rect.x, r.rect.y, r.rect.w, r.rect.h,
+        ldock::ui::drawRoundedRect(cr, r.rect.x, r.rect.y, r.rect.w, r.rect.h,
                         theme.roundingVerySmall, hc);
       }
       Color fg = r.destructive ? theme.m3.m3error : theme.colors.colOnLayer0;
-      drawMaterialSymbol(cr, r.icon, 17.0, fg, r.rect.x + 16.5,
+      ldock::ui::drawMaterialSymbol(cr, r.icon, 17.0, fg, r.rect.x + 16.5,
                          r.rect.y + r.rect.h * 0.5);
       drawText(cr, r.label, theme.fontMain, theme.fontSmall, fg,
                r.rect.x + 33.0, r.rect.y, r.rect.w - 41.0, r.rect.h,
@@ -1055,7 +1055,7 @@ void FolderPopup::render(cairo_t *cr, int w, int h) {
     double pillH = 28.0;
     double pillX = bodyX + (bodyW - pillW) * 0.5;
     double pillY = bodyY + bodyH - pillH - 8.0;
-    drawRoundedRect(cr, pillX, pillY, pillW, pillH, 14.0,
+    ldock::ui::drawRoundedRect(cr, pillX, pillY, pillW, pillH, 14.0,
                     theme.colors.colLayer2, theme.colors.colLayer0Border, 1.0);
     drawText(cr, statusToast_, theme.fontMain, theme.fontSmaller,
              theme.colors.colOnLayer0, pillX, pillY, pillW, pillH,

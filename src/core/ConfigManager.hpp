@@ -38,7 +38,6 @@ public:
 private:
   void setupWatches();
   void loadSharedAppearance();
-  void updateThemeColor(const std::string &snakeKey, const std::string &hexVal);
 
   DockConfig config_;
   DockTheme theme_;

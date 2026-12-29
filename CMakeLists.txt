@@ -16,6 +16,19 @@ pkg_check_modules(RSVG REQUIRED IMPORTED_TARGET librsvg-2.0)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
 
 option(LOGICAL_USE_INSTALLED_DEPS "Prefer installed logical-* packages over sibling source trees" OFF)
+if(NOT TARGET logical-ui::logical-ui)
+    if(NOT LOGICAL_USE_INSTALLED_DEPS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../logical-ui/CMakeLists.txt")
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../logical-ui"
+                         "${CMAKE_CURRENT_BINARY_DIR}/_deps/logical-ui"
+                         EXCLUDE_FROM_ALL)
+    else()
+        find_package(logical-ui 1 CONFIG QUIET)
+        if(NOT TARGET logical-ui::logical-ui)
+            pkg_check_modules(LOGICAL_UI REQUIRED IMPORTED_TARGET logical-ui>=1.0)
+            add_library(logical-ui::logical-ui ALIAS PkgConfig::LOGICAL_UI)
+        endif()
+    endif()
+endif()
 if(NOT TARGET logical-core::logical-core)
     if(NOT LOGICAL_USE_INSTALLED_DEPS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../logical-core/CMakeLists.txt")
         add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../logical-core"
@@ -75,6 +88,7 @@ target_compile_options(logical-dock PRIVATE
 
 target_link_libraries(logical-dock PRIVATE
     logical-core::logical-core
+    logical-ui::logical-ui
     PkgConfig::CAIRO
     PkgConfig::PANGOCAIRO
     PkgConfig::WAYLAND_CLIENT

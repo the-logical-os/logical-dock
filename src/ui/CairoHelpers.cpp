@@ -164,14 +164,14 @@ void drawRoundedRect(cairo_t *cr, double x, double y, double w, double h,
     return;
   if (fill.a > 0.001) {
     roundedRectPath(cr, x, y, w, h, radius);
-    setColor(cr, fill);
+    ldock::ui::setColor(cr, fill);
     cairo_fill(cr);
   }
   if (borderWidth > 0.0 && border.a > 0.001) {
     double half = borderWidth * 0.5;
     roundedRectPath(cr, x + half, y + half, w - borderWidth, h - borderWidth,
                     std::max(0.0, radius - half));
-    setColor(cr, border);
+    ldock::ui::setColor(cr, border);
     cairo_set_line_width(cr, borderWidth);
     cairo_stroke(cr);
   }
@@ -263,7 +263,7 @@ void drawText(cairo_t *cr, const std::string &text,
   cairo_rectangle(cr, x, std::min(y, drawY), w, std::max(h, logH));
   cairo_clip(cr);
   cairo_move_to(cr, x, drawY);
-  setColor(cr, color);
+  ldock::ui::setColor(cr, color);
   pango_cairo_show_layout(cr, layout);
   cairo_restore(cr);
 }
@@ -348,7 +348,7 @@ void drawMaterialSymbol(cairo_t *cr, const std::string &symbolName,
   double scaleRatio = clampedPx / static_cast<double>(rasterPx);
 
   cairo_save(cr);
-  setColor(cr, color);
+  ldock::ui::setColor(cr, color);
   cairo_translate(cr, centerX, centerY);
   if (std::abs(scaleRatio - 1.0) > 0.008) {
     cairo_scale(cr, scaleRatio, scaleRatio);
