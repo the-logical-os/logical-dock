@@ -1,3 +1,4 @@
+#include <logical-core/String.hpp>
 #include "services/DesktopEntries.hpp"
 #include "core/ConfigManager.hpp"
 
@@ -505,57 +506,12 @@ std::string DesktopEntries::guessIcon(
   return cacheAndReturn("application-x-executable");
 }
 
-static std::vector<std::string> shellSplitArgs(const std::string &str) {
-  std::vector<std::string> out;
-  std::string cur;
-  bool inToken = false;
-  char quote = 0;
-
-  for (size_t i = 0; i < str.size(); ++i) {
-    char c = str[i];
-    if (quote) {
-      if (c == quote) {
-        quote = 0;
-      } else if (c == '\\' && quote == '"' && i + 1 < str.size()) {
-        cur.push_back(str[++i]);
-      } else {
-        cur.push_back(c);
-      }
-      continue;
-    }
-    if (std::isspace(static_cast<unsigned char>(c))) {
-      if (inToken) {
-        out.push_back(std::move(cur));
-        cur.clear();
-        inToken = false;
-      }
-      continue;
-    }
-    if (c == '\'' || c == '"') {
-      quote = c;
-      inToken = true;
-      continue;
-    }
-    if (c == '\\' && i + 1 < str.size()) {
-      cur.push_back(str[++i]);
-      inToken = true;
-      continue;
-    }
-    cur.push_back(c);
-    inToken = true;
-  }
-  if (inToken) {
-    out.push_back(std::move(cur));
-  }
-  return out;
-}
-
 static std::vector<std::string>
 expandDesktopExecArgs(const std::string &execLine,
                       const std::string &iconName,
                       const std::string &displayName,
                       const std::string &desktopPath) {
-  auto tokens = shellSplitArgs(execLine);
+  auto tokens = lcore::shellSplitArgs(execLine);
   std::vector<std::string> out;
   out.reserve(tokens.size() + 1);
   for (const std::string &tok : tokens) {

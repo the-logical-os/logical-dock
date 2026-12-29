@@ -1,3 +1,5 @@
+#include <logical-core/Paths.hpp>
+#include <logical-core/Time.hpp>
 #include "core/ConfigManager.hpp"
 #include <nlohmann/json.hpp>
 
@@ -7,50 +9,23 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <sys/inotify.h>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 namespace ldock {
 
-std::string ConfigManager::homeDir() {
-  const char *h = std::getenv("HOME");
-  return h ? std::string(h) : "/tmp";
-}
+std::string ConfigManager::homeDir() { return lcore::homeDir(); }
 
-std::string ConfigManager::configDir() {
-  const char *xdg = std::getenv("XDG_CONFIG_HOME");
-  if (xdg && *xdg)
-    return std::string(xdg);
-  return homeDir() + "/.config";
-}
+std::string ConfigManager::configDir() { return lcore::configDir(); }
 
-std::string ConfigManager::stateDir() {
-  const char *xdg = std::getenv("XDG_STATE_HOME");
-  if (xdg && *xdg)
-    return std::string(xdg);
-  return homeDir() + "/.local/state";
-}
+std::string ConfigManager::stateDir() { return lcore::stateDir(); }
 
 ConfigManager::ConfigManager() {
   logicalDirPath_ = configDir() + "/logical";
   systemFilePath_ = logicalDirPath_ + "/system.json";
   configFilePath_ = logicalDirPath_ + "/dock.json";
-
-  std::string logicalColors = stateDir() + "/logical/colors.json";
-  std::string usrColors = stateDir() + "/user/generated/colors.json";
-  std::string qsColors = stateDir() + "/quickshell/user/generated/colors.json";
-  if (fs::exists(logicalColors)) {
-    colorsFilePath_ = logicalColors;
-  } else if (fs::exists(usrColors)) {
-    colorsFilePath_ = usrColors;
-  } else if (fs::exists(qsColors)) {
-    colorsFilePath_ = qsColors;
-  } else {
-    colorsFilePath_ = logicalColors;
-  }
+  colorsFilePath_ = lcore::detectColorsPath();
   colorsDirPath_ = fs::path(colorsFilePath_).parent_path().string();
 }
 
@@ -58,10 +33,7 @@ ConfigManager::~ConfigManager() {
   if (savePending_) {
     saveNow();
   }
-  if (inotifyFd_ >= 0) {
-    close(inotifyFd_);
-    inotifyFd_ = -1;
-  }
+  watcher_.close();
 }
 
 bool ConfigManager::init() {
@@ -78,67 +50,31 @@ bool ConfigManager::init() {
 }
 
 void ConfigManager::setupWatches() {
-  inotifyFd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  if (inotifyFd_ < 0)
+  if (!watcher_.init())
     return;
-
-  if (fs::exists(logicalDirPath_)) {
-    wdLogicalDir_ = inotify_add_watch(inotifyFd_, logicalDirPath_.c_str(),
-                                      IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-  }
-  if (fs::exists(colorsDirPath_)) {
-    wdColorsDir_ = inotify_add_watch(inotifyFd_, colorsDirPath_.c_str(),
-                                     IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-  }
+  wdLogicalDir_ = watcher_.addDirectory(
+      logicalDirPath_, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+  wdColorsDir_ = watcher_.addDirectory(
+      colorsDirPath_, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
 }
 
 void ConfigManager::processInotifyEvents() {
-  if (inotifyFd_ < 0)
-    return;
-  char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-  uint64_t nowSet = 0;
-  while (true) {
-    ssize_t len = read(inotifyFd_, buf, sizeof(buf));
-    if (len <= 0)
-      break;
-    for (char *ptr = buf; ptr < buf + len;) {
-      auto *ev = reinterpret_cast<struct inotify_event *>(ptr);
-      if (ev->len > 0) {
-        std::string_view name(ev->name);
-        if (ev->wd == wdLogicalDir_ && name == "dock.json") {
-          if (!suppressReload_) {
-            reloadPending_ = true;
-            reloadAtMs_ = nowSet;
-          }
-          suppressReload_ = false;
-        } else if (ev->wd == wdLogicalDir_ && name == "system.json") {
-          reloadPending_ = true;
-          reloadAtMs_ = nowSet;
-        } else if (ev->wd == wdColorsDir_ && name == "colors.json") {
-          themeReloadPending_ = true;
-          themeReloadAtMs_ = nowSet;
-        }
-      }
-      ptr += sizeof(struct inotify_event) + ev->len;
+  uint64_t now = lcore::steadyNowMs();
+  watcher_.processEvents([this, now](int wd, std::string_view name, uint32_t) {
+    if (wd == wdLogicalDir_ && name == "dock.json") {
+      watcher_.schedule("config", now, 50);
+    } else if (wd == wdLogicalDir_ && name == "system.json") {
+      watcher_.scheduleUnchecked("config", now, 50);
+    } else if (wd == wdColorsDir_ && name == "colors.json") {
+      watcher_.scheduleUnchecked("theme", now, 40);
     }
-  }
+  });
 }
 
 uint64_t ConfigManager::nextWakeupMs(uint64_t nowMs) const {
-  uint64_t waitMs = std::numeric_limits<uint64_t>::max();
+  uint64_t waitMs = watcher_.nextWakeupMs(nowMs);
   if (savePending_) {
     uint64_t rem = (saveAtMs_ <= nowMs) ? 0 : (saveAtMs_ - nowMs);
-    waitMs = std::min(waitMs, rem);
-  }
-  if (reloadPending_) {
-    uint64_t rem =
-        (reloadAtMs_ == 0 || reloadAtMs_ <= nowMs) ? 0 : (reloadAtMs_ - nowMs);
-    waitMs = std::min(waitMs, rem);
-  }
-  if (themeReloadPending_) {
-    uint64_t rem = (themeReloadAtMs_ == 0 || themeReloadAtMs_ <= nowMs)
-                       ? 0
-                       : (themeReloadAtMs_ - nowMs);
     waitMs = std::min(waitMs, rem);
   }
   return waitMs;
@@ -149,27 +85,15 @@ void ConfigManager::tick(uint64_t nowMs) {
     savePending_ = false;
     saveNow();
   }
-  if (reloadPending_) {
-    if (reloadAtMs_ == 0) {
-      reloadAtMs_ = nowMs + 50;
-    } else if (nowMs >= reloadAtMs_) {
-      reloadPending_ = false;
-      reloadAtMs_ = 0;
-      reloadConfig();
-      if (onConfigChanged)
-        onConfigChanged();
-    }
+  if (watcher_.takeIfReady("config", nowMs)) {
+    reloadConfig();
+    if (onConfigChanged)
+      onConfigChanged();
   }
-  if (themeReloadPending_) {
-    if (themeReloadAtMs_ == 0) {
-      themeReloadAtMs_ = nowMs + 40;
-    } else if (nowMs >= themeReloadAtMs_) {
-      themeReloadPending_ = false;
-      themeReloadAtMs_ = 0;
-      reloadTheme();
-      if (onThemeChanged)
-        onThemeChanged();
-    }
+  if (watcher_.takeIfReady("theme", nowMs)) {
+    reloadTheme();
+    if (onThemeChanged)
+      onThemeChanged();
   }
 }
 
@@ -295,18 +219,8 @@ void ConfigManager::saveNow() {
   dockObj["folderGridMode"] = config_.folderGridMode;
   dockObj["folderShowHidden"] = config_.folderShowHidden;
 
-  std::error_code ec;
-  fs::create_directories(logicalDirPath_, ec);
-
-  suppressReload_ = true;
-  std::string tmpPath = configFilePath_ + ".tmp";
-  {
-    std::ofstream ofs(tmpPath, std::ios::trunc);
-    if (ofs.is_open()) {
-      ofs << dockObj.dump(4) << "\n";
-    }
-  }
-  fs::rename(tmpPath, configFilePath_, ec);
+  watcher_.suppress("config", lcore::steadyNowMs() + 350);
+  lcore::atomicWriteFile(configFilePath_, dockObj.dump(4) + "\n", 0644);
 }
 
 void ConfigManager::updateThemeColor(const std::string &k,

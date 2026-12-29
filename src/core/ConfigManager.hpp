@@ -1,5 +1,6 @@
 #pragma once
 
+#include <logical-core/ConfigWatcher.hpp>
 #include "core/Types.hpp"
 #include <cstdint>
 #include <functional>
@@ -13,7 +14,7 @@ public:
   ~ConfigManager();
 
   bool init();
-  int inotifyFd() const { return inotifyFd_; }
+  int inotifyFd() const { return watcher_.fd(); }
   void processInotifyEvents();
   void tick(uint64_t nowMs);
   uint64_t nextWakeupMs(uint64_t nowMs) const;
@@ -48,17 +49,12 @@ private:
   std::string colorsFilePath_;
   std::string colorsDirPath_;
 
-  int inotifyFd_ = -1;
+  lcore::ConfigWatcher watcher_;
   int wdLogicalDir_ = -1;
   int wdColorsDir_ = -1;
 
-  bool suppressReload_ = false;
   bool savePending_ = false;
   uint64_t saveAtMs_ = 0;
-  bool reloadPending_ = false;
-  uint64_t reloadAtMs_ = 0;
-  bool themeReloadPending_ = false;
-  uint64_t themeReloadAtMs_ = 0;
 };
 
 } // namespace ldock

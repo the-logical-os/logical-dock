@@ -1,3 +1,4 @@
+#include <logical-core/Clipboard.hpp>
 #include "ui/FolderPopup.hpp"
 #include "ui/CairoHelpers.hpp"
 #include "wayland/WlrLayerShellProtocol.hpp"
@@ -727,15 +728,13 @@ FolderPopup::buildOverlayActions() const {
   add("file_copy", "Copy file", false, [this, p]() {
     auto *self = const_cast<FolderPopup *>(this);
     std::string uri = encodeFileUri(p);
-    DesktopEntries::execDetached(
-        {"sh", "-c", "printf '%s\\n' \"$1\" | wl-copy -t text/uri-list", "sh",
-         uri});
+    lcore::setClipboardMime("text/uri-list", uri + "\n");
     self->hasActionTarget_ = false;
     self->showToast("File copied", WaylandApp::nowMs());
   });
   add("content_copy", "Copy path", false, [this, p]() {
     auto *self = const_cast<FolderPopup *>(this);
-    DesktopEntries::execDetached({"wl-copy", "--", p});
+    lcore::setClipboardText(p);
     self->hasActionTarget_ = false;
     self->showToast("Path copied", WaylandApp::nowMs());
   });
