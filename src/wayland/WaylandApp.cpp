@@ -13,6 +13,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <limits>
 #include <malloc.h>
 #include <sstream>
 #include <sys/mman.h>
@@ -693,7 +694,9 @@ ShmSlot *LayerSurface::acquireSlot(int w, int h) {
     if (!s.busy) {
       if (s.width != w || s.height != h) {
         WaylandApp::destroyShmSlot(s);
-        if (!WaylandApp::createShmSlot(app_.shm(), s, w, h, w * 4,
+        int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+        if (stride <= 0 ||
+            !WaylandApp::createShmSlot(app_.shm(), s, w, h, stride,
                                        WL_SHM_FORMAT_ARGB8888)) {
           return nullptr;
         }
@@ -703,7 +706,9 @@ ShmSlot *LayerSurface::acquireSlot(int w, int h) {
   }
   // If both are busy, overwrite slot 0 cleanly
   WaylandApp::destroyShmSlot(slots_[0]);
-  if (!WaylandApp::createShmSlot(app_.shm(), slots_[0], w, h, w * 4,
+  int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+  if (stride <= 0 ||
+      !WaylandApp::createShmSlot(app_.shm(), slots_[0], w, h, stride,
                                  WL_SHM_FORMAT_ARGB8888)) {
     return nullptr;
   }
@@ -769,7 +774,14 @@ bool WaylandApp::createShmSlot(wl_shm *shm, ShmSlot &slot, int w, int h,
                                int stride, uint32_t wlFormat) {
   if (!shm || w <= 0 || h <= 0 || stride <= 0)
     return false;
-  size_t sz = static_cast<size_t>(stride) * static_cast<size_t>(h);
+  int minStride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+  if (minStride <= 0 || stride < minStride)
+    return false;
+  size_t uStride = static_cast<size_t>(stride);
+  size_t uH = static_cast<size_t>(h);
+  if (uStride > static_cast<size_t>(std::numeric_limits<int32_t>::max()) / uH)
+    return false;
+  size_t sz = uStride * uH;
   int fd = createAnonFile(sz);
   if (fd < 0)
     return false;
@@ -781,9 +793,13 @@ bool WaylandApp::createShmSlot(wl_shm *shm, ShmSlot &slot, int w, int h,
   }
 
   wl_shm_pool *pool = wl_shm_create_pool(shm, fd, static_cast<int32_t>(sz));
+  close(fd);
+  if (!pool) {
+    munmap(mem, sz);
+    return false;
+  }
   wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, wlFormat);
   wl_shm_pool_destroy(pool);
-  close(fd);
 
   if (!buf) {
     munmap(mem, sz);
@@ -1808,8 +1824,9 @@ void WaylandApp::startOutgoingDrag(wl_surface *originSurface,
   if (iconSurf && compositor_ && shm_) {
     int iw = cairo_image_surface_get_width(iconSurf);
     int ih = cairo_image_surface_get_height(iconSurf);
-    if (iw > 0 && ih > 0 &&
-        createShmSlot(shm_, outgoingIconSlot_, iw, ih, iw * 4,
+    int iconStride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, iw);
+    if (iw > 0 && ih > 0 && iconStride > 0 &&
+        createShmSlot(shm_, outgoingIconSlot_, iw, ih, iconStride,
                       WL_SHM_FORMAT_ARGB8888)) {
       cairo_surface_flush(iconSurf);
       const unsigned char *src = cairo_image_surface_get_data(iconSurf);

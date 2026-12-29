@@ -29,8 +29,12 @@ int main() {
   mallopt(M_MMAP_THRESHOLD, 65536);
   mallopt(M_TRIM_THRESHOLD, 131072);
 
-  std::signal(SIGINT, onSignal);
-  std::signal(SIGTERM, onSignal);
+  struct sigaction sa {};
+  sa.sa_handler = onSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; // Interrupt poll() cleanly without SA_RESTART
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
   std::signal(SIGPIPE, SIG_IGN);
 
   GMainContext *gctx = g_main_context_default();
@@ -247,6 +251,10 @@ int main() {
                                 waitMs, static_cast<uint64_t>(INT_MAX)));
 
     int ret = poll(fds.data(), fds.size(), pollTimeout);
+    if (ret < 0) {
+      wl_display_cancel_read(wl.display());
+      continue;
+    }
     if (wlIdx >= 0 && (fds[wlIdx].revents & POLLIN)) {
       wl.dispatchEvents();
     } else {

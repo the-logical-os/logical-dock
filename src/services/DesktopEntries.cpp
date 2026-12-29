@@ -505,31 +505,102 @@ std::string DesktopEntries::guessIcon(
   return cacheAndReturn("application-x-executable");
 }
 
-static std::string stripDesktopFieldCodes(const std::string &execLine,
-                                          const std::string &iconName,
-                                          const std::string &displayName,
-                                          const std::string &desktopPath) {
-  std::string out;
-  out.reserve(execLine.size());
-  for (size_t i = 0; i < execLine.size(); ++i) {
-    if (execLine[i] == '%' && i + 1 < execLine.size()) {
-      char code = execLine[i + 1];
-      ++i;
-      if (code == '%') {
-        out.push_back('%');
-      } else if (code == 'i' && !iconName.empty()) {
-        out += "--icon \"" + iconName + "\"";
-      } else if (code == 'c' && !displayName.empty()) {
-        out += "\"" + displayName + "\"";
-      } else if (code == 'k' && !desktopPath.empty()) {
-        out += "\"" + desktopPath + "\"";
+static std::vector<std::string> shellSplitArgs(const std::string &str) {
+  std::vector<std::string> out;
+  std::string cur;
+  bool inToken = false;
+  char quote = 0;
+
+  for (size_t i = 0; i < str.size(); ++i) {
+    char c = str[i];
+    if (quote) {
+      if (c == quote) {
+        quote = 0;
+      } else if (c == '\\' && quote == '"' && i + 1 < str.size()) {
+        cur.push_back(str[++i]);
+      } else {
+        cur.push_back(c);
       }
-      // %f %F %u %U %d %D %n %N %v %m -> stripped when launching without files
-    } else {
-      out.push_back(execLine[i]);
+      continue;
     }
+    if (std::isspace(static_cast<unsigned char>(c))) {
+      if (inToken) {
+        out.push_back(std::move(cur));
+        cur.clear();
+        inToken = false;
+      }
+      continue;
+    }
+    if (c == '\'' || c == '"') {
+      quote = c;
+      inToken = true;
+      continue;
+    }
+    if (c == '\\' && i + 1 < str.size()) {
+      cur.push_back(str[++i]);
+      inToken = true;
+      continue;
+    }
+    cur.push_back(c);
+    inToken = true;
   }
-  return trim(out);
+  if (inToken) {
+    out.push_back(std::move(cur));
+  }
+  return out;
+}
+
+static std::vector<std::string>
+expandDesktopExecArgs(const std::string &execLine,
+                      const std::string &iconName,
+                      const std::string &displayName,
+                      const std::string &desktopPath) {
+  auto tokens = shellSplitArgs(execLine);
+  std::vector<std::string> out;
+  out.reserve(tokens.size() + 1);
+  for (const std::string &tok : tokens) {
+    if (tok == "%f" || tok == "%F" || tok == "%u" || tok == "%U" ||
+        tok == "%d" || tok == "%D" || tok == "%n" || tok == "%N" ||
+        tok == "%v" || tok == "%m") {
+      continue;
+    }
+    if (tok == "%i") {
+      if (!iconName.empty()) {
+        out.push_back("--icon");
+        out.push_back(iconName);
+      }
+      continue;
+    }
+    if (tok == "%c") {
+      if (!displayName.empty())
+        out.push_back(displayName);
+      continue;
+    }
+    if (tok == "%k") {
+      if (!desktopPath.empty())
+        out.push_back(desktopPath);
+      continue;
+    }
+    std::string expanded;
+    expanded.reserve(tok.size());
+    for (size_t j = 0; j < tok.size(); ++j) {
+      if (tok[j] == '%' && j + 1 < tok.size()) {
+        char code = tok[++j];
+        if (code == '%')
+          expanded.push_back('%');
+        else if (code == 'c')
+          expanded += displayName;
+        else if (code == 'k')
+          expanded += desktopPath;
+        // Drop other inline field codes cleanly without shell interpolation.
+      } else {
+        expanded.push_back(tok[j]);
+      }
+    }
+    if (!expanded.empty())
+      out.push_back(std::move(expanded));
+  }
+  return out;
 }
 
 void DesktopEntries::executeCommand(const std::string &execLine,
@@ -537,10 +608,17 @@ void DesktopEntries::executeCommand(const std::string &execLine,
                                     const std::string &iconName,
                                     const std::string &displayName,
                                     const std::string &desktopPath) {
-  std::string cmd =
-      stripDesktopFieldCodes(execLine, iconName, displayName, desktopPath);
-  if (cmd.empty())
+  auto args =
+      expandDesktopExecArgs(execLine, iconName, displayName, desktopPath);
+  if (args.empty())
     return;
+
+  // Build argv strictly before fork() to avoid post-fork heap allocations.
+  std::vector<char *> cargs;
+  cargs.reserve(args.size() + 1);
+  for (const auto &a : args)
+    cargs.push_back(const_cast<char *>(a.c_str()));
+  cargs.push_back(nullptr);
 
   pid_t pid = fork();
   if (pid == 0) {
@@ -552,7 +630,7 @@ void DesktopEntries::executeCommand(const std::string &execLine,
         if (chdir(workingDir.c_str()) != 0) {
         }
       }
-      execl("/bin/sh", "sh", "-c", cmd.c_str(), nullptr);
+      execvp(cargs[0], cargs.data());
       _exit(127);
     }
     _exit(0);
@@ -565,16 +643,18 @@ void DesktopEntries::executeCommand(const std::string &execLine,
 void DesktopEntries::execDetached(const std::vector<std::string> &args) {
   if (args.empty())
     return;
+
+  std::vector<char *> cargs;
+  cargs.reserve(args.size() + 1);
+  for (const auto &a : args)
+    cargs.push_back(const_cast<char *>(a.c_str()));
+  cargs.push_back(nullptr);
+
   pid_t pid = fork();
   if (pid == 0) {
     setsid();
     pid_t pid2 = fork();
     if (pid2 == 0) {
-      std::vector<char *> cargs;
-      cargs.reserve(args.size() + 1);
-      for (const auto &a : args)
-        cargs.push_back(const_cast<char *>(a.c_str()));
-      cargs.push_back(nullptr);
       execvp(cargs[0], cargs.data());
       _exit(127);
     }
