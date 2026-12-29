@@ -27,7 +27,7 @@ void drawDockTileVisual(ltk::Painter &p, const ltk::Rect &r,
                         const ProgressInfo &pi, double progressVal,
                         double entranceY, double entranceOpacity,
                         double entranceScale, double iconY, double iconScale,
-                        double magScale, double hoverLift, double rippleRadius,
+                        double rippleRadius,
                         double rippleOpacity, double rippleCX, double rippleCY,
                         double squircleDotSize, double squircleDotActive,
                         double folderBarWidth, const double dotWidths[3],
@@ -76,10 +76,10 @@ void drawDockTileVisual(ltk::Painter &p, const ltk::Rect &r,
   const double tileW = squircle ? tileSize : normalIconSize;
   const double tileH = tileW;
   const double tileCX = bx + bw * 0.5;
-  const double tileCY = by + bh * 0.5 + iconY - liftY + hoverLift;
+  const double tileCY = by + bh * 0.5 + iconY - liftY;
   const double tileX = tileCX - tileW * 0.5;
   const double tileY = tileCY - tileH * 0.5;
-  const double totalScale = iconScale * magScale;
+  const double totalScale = iconScale;
 
   p.save();
   p.translate(tileCX, tileCY);
@@ -292,7 +292,7 @@ DockWindow::DockWindow(ltk::wayland::AppLoop &wl,
                              const ltk::wayland::PixelBufferView &buf) {
     if (hostPaint)
       hostPaint(buf);
-    if (dockHovered_ || isDraggingApp_ || isResizingDock_)
+    if (isDraggingApp_ || isResizingDock_)
       wl_.setCursor(desiredCursor_);
   };
 
@@ -1291,7 +1291,9 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                  {.sizePx = theme.fontSmaller,
                                   .weight = 450,
                                   .family = theme.fontMain,
-                                  .color = theme.onTooltip});
+                                  .color = theme.onTooltip,
+                                  .wrap = false,
+                                  .maxLines = 1});
                        });
               }
 
@@ -1384,12 +1386,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                           bool appsHov = !isDraggingApp_ &&
                                          dragSourceIndex_ == -1 &&
                                          hoveredKey_ == "__apps__";
-                          double appsMag = ui.spring(
-                              "apps_mag", appsHov ? 1.12 : 1.0,
-                              SpringSpec::SpatialFast());
-                          double appsLift = ui.spring(
-                              "apps_lift", appsHov ? (-2.5 * scale) : 0.0,
-                              SpringSpec::SpatialFast());
+
                           const ltk::Theme *themePtr = &theme;
                           const bool monoIcons = cfg.monochromeIcons;
                           const double padOut = 16.0 * scale;
@@ -1405,7 +1402,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                        [themePtr, squircle, scale, tileSize,
                                         squircleRadius, squircleIconSize,
                                         normalIconSize, appsHov, monoIcons,
-                                        appsMag, appsLift, now, padOut,
+                                        now, padOut,
                                         appsWVal, bgH,
                                         aEy = appsSt.entranceY.value(),
                                         aEo = appsSt.entranceOpacity.value(),
@@ -1428,7 +1425,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                              squircleIconSize, normalIconSize,
                                              true, false, false, appsHov, false,
                                              monoIcons, none, 0.0, aEy, aEo,
-                                             aEs, aIy, aIs, appsMag, appsLift,
+                                             aEs, aIy, aIs,
                                              aRr, aRo, aRcx, aRcy, 4.0, 0.0,
                                              0.0, zDots, zDots, now, {}, {});
                                        },
@@ -1625,28 +1622,6 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                                   hoveredKey_ == e.appId);
                                     bool hasWin = !e.toplevels.empty();
 
-                                    // Spring hover magnification across neighbors
-                                    double targetMag = 1.0;
-                                    double targetLift = 0.0;
-                                    if (!isDraggingApp_ && !isResizingDock_ &&
-                                        hoveredDockIndex_ >= 0) {
-                                      int dist =
-                                          std::abs(i - hoveredDockIndex_);
-                                      if (dist == 0) {
-                                        targetMag = 1.14;
-                                        targetLift = -3.0 * scale;
-                                      } else if (dist == 1) {
-                                        targetMag = 1.06;
-                                        targetLift = -1.5 * scale;
-                                      }
-                                    }
-                                    double mag =
-                                        ui.spring("hover_mag", targetMag,
-                                                  SpringSpec::SpatialFast());
-                                    double hoverLift =
-                                        ui.spring("hover_lift", targetLift,
-                                                  SpringSpec::SpatialFast());
-
                                     std::string iconName =
                                         resolveIconForEntry(e);
                                     double fgSize = squircle ? squircleIconSize
@@ -1765,7 +1740,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                                squircleRadius, squircleIconSize,
                                                normalIconSize, mono, now,
                                                isFolder, isFolderOpen, isHov,
-                                               hasWin, mag, hoverLift, iconImg,
+                                               hasWin, iconImg,
                                                bdImg, dws, das, padOut, slotW,
                                                bgH, pi = st.lastProgress,
                                                pv = st.progressWidth.value(),
@@ -1791,8 +1766,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                                     normalIconSize, false,
                                                     isFolder, isFolderOpen,
                                                     isHov, hasWin, mono, pi, pv,
-                                                    ey, eo, es, iy, is, mag,
-                                                    hoverLift, rr, ro, rcx, rcy,
+                                                    ey, eo, es, iy, is, rr, ro, rcx, rcy,
                                                     sds, sda, fbw, dws, das,
                                                     now, iconImg, bdImg);
                                               },
@@ -1936,8 +1910,8 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                                        squircleRadius, squircleIconSize,
                                        normalIconSize, true, false, false,
                                        false, false, mono, none, 0.0, 0.0, 1.0,
-                                       1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-                                       0.0, 4.0, 0.0, 0.0, zeroDots, zeroDots,
+                                       1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                                       0.0, 4.0, 0.0, zeroDots, zeroDots,
                                        0, {}, {});
                                  },
                                  "snap_apps");
@@ -1988,17 +1962,6 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                         continue;
                       }
                       double slotW = tileSize + (squircle ? 2.0 : 4.0) * scale;
-                      double mag = 1.0, lift = 0.0;
-                      if (hoveredIndex >= 0) {
-                        int d = std::abs(i - hoveredIndex);
-                        if (d == 0) {
-                          mag = 1.14;
-                          lift = -3.0 * scale;
-                        } else if (d == 1) {
-                          mag = 1.06;
-                          lift = -1.5 * scale;
-                        }
-                      }
                       double fgSize =
                           squircle ? squircleIconSize : normalIconSize;
                       int reqPx =
@@ -2029,7 +1992,7 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                              [&]() {
                                ui.canvas(
                                    slotW + padOut * 2.0, bgH + padOut * 2.0,
-                                   [tPtr, it, isHov, mag, lift, ic, bd, dws,
+                                   [tPtr, it, isHov, ic, bd, dws,
                                     das, squircle, scale, tileSize,
                                     squircleRadius, squircleIconSize,
                                     normalIconSize, mono, padOut, slotW,
@@ -2042,8 +2005,8 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                                          normalIconSize, false, it.isFolder,
                                          false, isHov, it.windowCount > 0, mono,
                                          it.progress, it.progress.progress, 0.0,
-                                         1.0, 1.0, 0.0, 1.0, mag, lift, 0.0,
-                                         0.0, 0.0, 0.0, it.active ? 5.0 : 4.0,
+                                         1.0, 1.0, 0.0, 1.0,
+                                         0.0, 0.0, 0.0, 0.0, it.active ? 5.0 : 4.0,
                                          it.active ? 1.0 : 0.0, 0.0, dws, das,
                                          200, ic, bd);
                                    },
