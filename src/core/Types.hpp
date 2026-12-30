@@ -104,11 +104,6 @@ struct ToplevelInfo {
   bool maximized = false;
   bool fullscreen = false;
   std::vector<wl_output *> outputs;
-
-  // Cached title progress so we never re-parse unchanged titles every tick
-  std::string cachedProgressTitle;
-  ProgressInfo cachedTitleProgress;
-  bool hasCachedTitleProgress = false;
 };
 
 struct TaskbarAppEntry {

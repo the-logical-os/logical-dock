@@ -146,7 +146,6 @@ int main(int argc, char **argv) {
       }
       if (info->title != ft.title) {
         info->title = ft.title;
-        info->hasCachedTitleProgress = false;
       }
       info->appId = ft.appId;
       info->activated = ft.activated;
@@ -206,12 +205,8 @@ int main(int argc, char **argv) {
     addDockForOutput(out);
     rebuildAll();
   };
-  app.onOutputRemoved = [&](const std::string &name) {
-    docks.erase(std::remove_if(docks.begin(), docks.end(),
-                               [&](const auto &d) {
-                                 return d->outputName() == name;
-                               }),
-                docks.end());
+  app.onOutputRemoved = [&](const std::string &) {
+    syncOutputs();
     rebuildAll();
   };
   toplevelMgr.onToplevelsChanged = [&]() { rebuildAll(); };
@@ -223,7 +218,6 @@ int main(int argc, char **argv) {
         auto tl = it->second;
         if (tl->title != ft.title) {
           tl->title = ft.title;
-          tl->hasCachedTitleProgress = false;
         }
         for (auto &d : docks)
           d->onToplevelTitleChanged(tl);
@@ -305,9 +299,6 @@ int main(int argc, char **argv) {
                               }
                             });
   }
-  if (progress.inotifyFd() >= 0)
-    app.watchFd(progress.inotifyFd(), POLLIN,
-                [&](int, short) { progress.processInotify(); });
   if (icons.thumbEventFd() >= 0) {
     app.watchFd(icons.thumbEventFd(), POLLIN, [&](int, short) {
       if (icons.processCompletedThumbnails()) {
@@ -339,29 +330,12 @@ int main(int argc, char **argv) {
 
   app.addTickHook(
       [&](uint64_t now) {
-        bool anyDockVisible = false;
-        for (const auto &d : docks) {
-          if (d->isRevealedOnScreen()) {
-            anyDockVisible = true;
-            break;
-          }
-        }
         cfg.tick(now);
-        progress.tick(now, cachedToplevels, hypr, anyDockVisible);
         for (auto &d : docks)
           d->tick(now);
       },
       [&](uint64_t now) {
-        bool anyDockVisible = false;
-        for (const auto &d : docks) {
-          if (d->isRevealedOnScreen()) {
-            anyDockVisible = true;
-            break;
-          }
-        }
         uint64_t waitMs = cfg.nextWakeupMs(now);
-        waitMs = std::min(
-            waitMs, progress.nextWakeupMs(now, cachedToplevels, anyDockVisible));
         for (const auto &d : docks)
           waitMs = std::min(waitMs, d->nextWakeupMs(now));
         waitMs = std::min(waitMs, glibBridge.nextWakeupMs());

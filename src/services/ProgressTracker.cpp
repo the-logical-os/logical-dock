@@ -1,17 +1,10 @@
 #include "services/ProgressTracker.hpp"
-#include "core/ConfigManager.hpp"
 #include "services/DesktopEntries.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
-#include <dirent.h>
-#include <fstream>
 #include <nlohmann/json.hpp>
-#include <sys/inotify.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 using json = nlohmann::json;
 
@@ -19,7 +12,8 @@ namespace ldock {
 
 namespace {
 
-constexpr uint64_t kTerminalPollIntervalMs = 1000;
+constexpr size_t kMaxKdeJobs = 128;
+constexpr size_t kMaxExplicitEntries = 256;
 
 const char *kDockIntrospectionXml = R"XML(
 <node>
@@ -121,270 +115,6 @@ std::string normalizeProgressAppId(const char *raw) {
   return DesktopEntries::toLower(s);
 }
 
-std::string resolveDownloadsPath() {
-  std::string home = ConfigManager::homeDir();
-  std::string userDirs = ConfigManager::configDir() + "/user-dirs.dirs";
-  std::ifstream ifs(userDirs);
-  if (ifs.is_open()) {
-    std::string line;
-    while (std::getline(ifs, line)) {
-      size_t a = 0;
-      while (a < line.size() &&
-             std::isspace(static_cast<unsigned char>(line[a])))
-        ++a;
-      if (a >= line.size() || line[a] == '#')
-        continue;
-      if (line.compare(a, 16, "XDG_DOWNLOAD_DIR") != 0)
-        continue;
-      size_t eq = line.find('=', a + 16);
-      if (eq == std::string::npos)
-        continue;
-      std::string val = line.substr(eq + 1);
-      size_t va = 0;
-      while (
-          va < val.size() &&
-          (std::isspace(static_cast<unsigned char>(val[va])) || val[va] == '"'))
-        ++va;
-      size_t vb = val.size();
-      while (vb > va &&
-             (std::isspace(static_cast<unsigned char>(val[vb - 1])) ||
-              val[vb - 1] == '"'))
-        --vb;
-      val = val.substr(va, vb - va);
-      if (val.rfind("$HOME", 0) == 0)
-        val = home + val.substr(5);
-      else if (val.rfind("${HOME}", 0) == 0)
-        val = home + val.substr(7);
-      if (!val.empty())
-        return val;
-    }
-  }
-  return home + "/Downloads";
-}
-
-bool endsWithStr(std::string_view s, std::string_view suffix) {
-  return s.size() >= suffix.size() &&
-         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
-std::string readProcCommLower(int pid) {
-  char path[64];
-  std::snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-  FILE *f = std::fopen(path, "r");
-  if (!f)
-    return "";
-  char buf[64];
-  size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-  std::fclose(f);
-  while (n > 0 &&
-         (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
-    --n;
-  for (size_t i = 0; i < n; ++i) {
-    buf[i] =
-        static_cast<char>(std::tolower(static_cast<unsigned char>(buf[i])));
-  }
-  return std::string(buf, n);
-}
-
-void readProcDirectChildren(int pid, std::vector<int> &outChildren) {
-  char path[96];
-  std::snprintf(path, sizeof(path), "/proc/%d/task/%d/children", pid, pid);
-  FILE *f = std::fopen(path, "r");
-  if (!f)
-    return;
-  char buf[512];
-  size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-  std::fclose(f);
-  buf[n] = '\0';
-  char *cur = buf;
-  while (*cur) {
-    while (*cur == ' ' || *cur == '\n')
-      ++cur;
-    if (!*cur)
-      break;
-    char *end = nullptr;
-    long v = std::strtol(cur, &end, 10);
-    if (end == cur)
-      break;
-    if (v > 0)
-      outChildren.push_back(static_cast<int>(v));
-    cur = end;
-  }
-}
-
-bool isKnownShell(std::string_view comm) {
-  return comm == "bash" || comm == "zsh" || comm == "fish" || comm == "sh" ||
-         comm == "dash" || comm == "nu";
-}
-
-bool isIgnoredInteractiveCmd(std::string_view comm) {
-  return comm == "vim" || comm == "nvim" || comm == "nano" || comm == "emacs" ||
-         comm == "less" || comm == "more" || comm == "man" || comm == "btop" ||
-         comm == "htop" || comm == "top" || comm == "nvtop" ||
-         comm == "lazygit" || comm == "tmux" || comm == "zellij";
-}
-
-bool terminalPidHasBusyCommand(int rootPid) {
-  std::vector<int> shellRoots;
-  readProcDirectChildren(rootPid, shellRoots);
-  if (shellRoots.empty())
-    return false;
-
-  std::vector<int> stack;
-  for (int cpid : shellRoots) {
-    std::string ccomm = readProcCommLower(cpid);
-    if (ccomm.empty())
-      continue;
-    if (isKnownShell(ccomm)) {
-      stack.push_back(cpid);
-    } else if (!isIgnoredInteractiveCmd(ccomm)) {
-      return true;
-    }
-  }
-
-  int visited = 0;
-  std::vector<int> children;
-  while (!stack.empty() && visited < 64) {
-    int cur = stack.back();
-    stack.pop_back();
-    ++visited;
-    children.clear();
-    readProcDirectChildren(cur, children);
-    for (int scpid : children) {
-      std::string scomm = readProcCommLower(scpid);
-      if (scomm.empty())
-        continue;
-      if (!isKnownShell(scomm) && !isIgnoredInteractiveCmd(scomm)) {
-        return true;
-      }
-      stack.push_back(scpid);
-    }
-  }
-  return false;
-}
-
-std::string canonicalTerminalComm(std::string_view appIdLow) {
-  if (appIdLow == "kitty" || endsWithStr(appIdLow, ".kitty"))
-    return "kitty";
-  if (appIdLow == "alacritty" || endsWithStr(appIdLow, ".alacritty"))
-    return "alacritty";
-  if (appIdLow == "foot" || appIdLow == "footclient" ||
-      endsWithStr(appIdLow, ".foot"))
-    return "foot";
-  if (appIdLow == "wezterm" ||
-      appIdLow.find("wezterm") != std::string_view::npos)
-    return "wezterm";
-  if (appIdLow == "konsole" || endsWithStr(appIdLow, ".konsole"))
-    return "konsole";
-  if (appIdLow.find("gnome.terminal") != std::string_view::npos ||
-      appIdLow == "gnome-terminal-server")
-    return "gnome-terminal-server";
-  if (appIdLow.find("ptyxis") != std::string_view::npos)
-    return "ptyxis";
-  if (appIdLow == "xfce4-terminal" || endsWithStr(appIdLow, ".xfce4-terminal"))
-    return "xfce4-terminal";
-  return "";
-}
-
-bool isWordBoundaryChar(char c) {
-  unsigned char uc = static_cast<unsigned char>(c);
-  return !std::isalnum(uc) && c != '_';
-}
-
-bool containsAsciiWordIcase(std::string_view hay, std::string_view needle,
-                            bool allowSlashPrefix = false) {
-  if (needle.empty() || hay.size() < needle.size())
-    return false;
-  for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(hay[i])) != needle[0])
-      continue;
-    if (i > 0) {
-      char prev = hay[i - 1];
-      if (allowSlashPrefix) {
-        if (!std::isspace(static_cast<unsigned char>(prev)) && prev != '/')
-          continue;
-      } else {
-        if (!isWordBoundaryChar(prev))
-          continue;
-      }
-    }
-    bool match = true;
-    for (size_t j = 1; j < needle.size(); ++j) {
-      if (std::tolower(static_cast<unsigned char>(hay[i + j])) != needle[j]) {
-        match = false;
-        break;
-      }
-    }
-    if (!match)
-      continue;
-    size_t after = i + needle.size();
-    if (after < hay.size() && !isWordBoundaryChar(hay[after]))
-      continue;
-    return true;
-  }
-  return false;
-}
-
-bool parseTitlePercentage(std::string_view title, double &outPct) {
-  for (size_t i = 0; i < title.size(); ++i) {
-    if (!std::isdigit(static_cast<unsigned char>(title[i])))
-      continue;
-    if (i > 0) {
-      char prev = title[i - 1];
-      if (!std::isspace(static_cast<unsigned char>(prev)) && prev != '[' &&
-          prev != '(') {
-        continue;
-      }
-    }
-    size_t j = i;
-    while (j < title.size() &&
-           std::isdigit(static_cast<unsigned char>(title[j])))
-      ++j;
-    size_t intDigits = j - i;
-    if (intDigits == 0 || intDigits > 3)
-      continue;
-
-    if (j < title.size() && title[j] == '.') {
-      if (intDigits > 2)
-        continue;
-      ++j;
-      size_t fracStart = j;
-      while (j < title.size() &&
-             std::isdigit(static_cast<unsigned char>(title[j])))
-        ++j;
-      if (j == fracStart)
-        continue;
-    }
-
-    char numBuf[32];
-    size_t numLen = std::min(sizeof(numBuf) - 1, j - i);
-    std::memcpy(numBuf, title.data() + i, numLen);
-    numBuf[numLen] = '\0';
-
-    while (j < title.size() &&
-           std::isspace(static_cast<unsigned char>(title[j])))
-      ++j;
-    if (j >= title.size() || title[j] != '%')
-      continue;
-    size_t afterPct = j + 1;
-    if (afterPct < title.size()) {
-      char next = title[afterPct];
-      if (!std::isspace(static_cast<unsigned char>(next)) && next != ']' &&
-          next != ')') {
-        continue;
-      }
-    }
-
-    char *endPtr = nullptr;
-    double val = std::strtod(numBuf, &endPtr);
-    if (endPtr != numBuf && val >= 0.0 && val <= 100.0) {
-      outPct = val;
-      return true;
-    }
-  }
-  return false;
-}
-
 std::string stripHexHashSuffix(const std::string &id) {
   size_t us = id.rfind('_');
   if (us == std::string::npos || us + 1 >= id.size())
@@ -406,9 +136,6 @@ ProgressTracker::~ProgressTracker() { stop(); }
 
 bool ProgressTracker::start() {
   stop();
-
-  setupDownloadsWatch();
-  scanDownloadsDirectory(false);
 
   GError *err = nullptr;
   bus_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
@@ -464,27 +191,11 @@ bool ProgressTracker::start() {
       bus_, nullptr, "com.canonical.Unity.LauncherEntry", "Update", nullptr,
       nullptr, G_DBUS_SIGNAL_FLAGS_NONE, onUnitySignal, this, nullptr);
 
-  // Server-side arg0="org.gtk.Application" match rule prevents waking on
-  // unrelated PropertiesChanged signals
-  gtkPropsSubId_ = g_dbus_connection_signal_subscribe(
-      bus_, nullptr, "org.freedesktop.DBus.Properties", "PropertiesChanged",
-      nullptr, "org.gtk.Application", G_DBUS_SIGNAL_FLAGS_NONE,
-      onGtkPropertiesChanged, this, nullptr);
-
   recomputeEffectiveProgress(false);
   return true;
 }
 
 void ProgressTracker::stop() {
-  if (dlInotifyFd_ >= 0) {
-    if (dlInotifyWd_ >= 0) {
-      inotify_rm_watch(dlInotifyFd_, dlInotifyWd_);
-      dlInotifyWd_ = -1;
-    }
-    close(dlInotifyFd_);
-    dlInotifyFd_ = -1;
-  }
-
   if (bus_) {
     for (auto &kv : kdeJobs_) {
       if (kv.second.regId != 0) {
@@ -496,10 +207,6 @@ void ProgressTracker::stop() {
     if (unitySubId_ != 0) {
       g_dbus_connection_signal_unsubscribe(bus_, unitySubId_);
       unitySubId_ = 0;
-    }
-    if (gtkPropsSubId_ != 0) {
-      g_dbus_connection_signal_unsubscribe(bus_, gtkPropsSubId_);
-      gtkPropsSubId_ = 0;
     }
     if (nameOwnerSubId_ != 0) {
       g_dbus_connection_signal_unsubscribe(bus_, nameOwnerSubId_);
@@ -537,17 +244,15 @@ void ProgressTracker::stop() {
     jobViewNodeInfo_ = nullptr;
   }
 
-  senderCommCache_.clear();
-  gtkBusyBySender_.clear();
+  unitySenderByAppId_.clear();
   explicitProgress_.clear();
-  busyTerminals_.clear();
   progressMap_.clear();
 }
 
 void ProgressTracker::updateNameOwnerWatch() {
   if (!bus_)
     return;
-  bool needWatch = !kdeJobs_.empty() || !gtkBusyBySender_.empty();
+  bool needWatch = !kdeJobs_.empty() || !unitySenderByAppId_.empty();
   if (needWatch && nameOwnerSubId_ == 0) {
     nameOwnerSubId_ = g_dbus_connection_signal_subscribe(
         bus_, "org.freedesktop.DBus", "org.freedesktop.DBus",
@@ -559,202 +264,17 @@ void ProgressTracker::updateNameOwnerWatch() {
   }
 }
 
-void ProgressTracker::setupDownloadsWatch() {
-  downloadsDir_ = resolveDownloadsPath();
-  struct stat st{};
-  if (::stat(downloadsDir_.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
-    return;
-  }
-  dlInotifyFd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-  if (dlInotifyFd_ >= 0) {
-    dlInotifyWd_ =
-        inotify_add_watch(dlInotifyFd_, downloadsDir_.c_str(),
-                          IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO);
-  }
-}
-
-void ProgressTracker::scanDownloadsDirectory(bool notify) {
-  bool nextChrome = false;
-  bool nextFirefox = false;
-
-  if (!downloadsDir_.empty()) {
-    if (DIR *d = opendir(downloadsDir_.c_str())) {
-      while (struct dirent *ent = readdir(d)) {
-        std::string_view name(ent->d_name);
-        if (endsWithStr(name, ".crdownload")) {
-          nextChrome = true;
-        } else if (endsWithStr(name, ".part")) {
-          nextFirefox = true;
-        }
-        if (nextChrome && nextFirefox)
-          break;
-      }
-      closedir(d);
-    }
-  }
-
-  if (nextChrome != hasChromeDownload_ || nextFirefox != hasFirefoxDownload_) {
-    hasChromeDownload_ = nextChrome;
-    hasFirefoxDownload_ = nextFirefox;
-    recomputeEffectiveProgress(notify);
-  }
-}
-
-void ProgressTracker::processInotify() {
-  if (dlInotifyFd_ < 0)
-    return;
-  char buf[2048] __attribute__((aligned(__alignof__(struct inotify_event))));
-  bool any = false;
-  while (true) {
-    ssize_t n = read(dlInotifyFd_, buf, sizeof(buf));
-    if (n <= 0)
-      break;
-    any = true;
-  }
-  if (any) {
-    scanDownloadsDirectory(true);
-  }
-}
-
-bool ProgressTracker::isTerminalAppId(const std::string &appId) {
-  if (appId.empty())
-    return false;
-  return !canonicalTerminalComm(DesktopEntries::toLower(appId)).empty();
-}
-
-bool ProgressTracker::hasOpenTerminal(
-    const std::vector<std::shared_ptr<ToplevelInfo>> &toplevels) {
-  for (const auto &tl : toplevels) {
-    if (tl && isTerminalAppId(tl->appId))
-      return true;
-  }
-  return false;
-}
-
-void ProgressTracker::checkActiveTerminals(
-    const std::vector<std::shared_ptr<ToplevelInfo>> &toplevels,
-    const HyprlandClient &hypr) {
-  std::unordered_set<std::string> openTerms;
-  std::unordered_map<std::string, std::vector<int>> termPids;
-
-  for (const auto &tl : toplevels) {
-    if (!tl || tl->appId.empty())
-      continue;
-    std::string termComm =
-        canonicalTerminalComm(DesktopEntries::toLower(tl->appId));
-    if (termComm.empty())
-      continue;
-    openTerms.insert(termComm);
-    if (termPids.find(termComm) == termPids.end()) {
-      termPids[termComm] = hypr.pidsForApp(tl->appId);
-    }
-  }
-
-  std::unordered_set<std::string> nextBusy;
-  if (!openTerms.empty()) {
-    // Fallback /proc scan ONLY if Hyprland didn't report a PID for an open
-    // terminal
-    bool needFallbackScan = false;
-    for (const auto &t : openTerms) {
-      if (termPids[t].empty()) {
-        needFallbackScan = true;
-        break;
-      }
-    }
-    if (needFallbackScan) {
-      if (DIR *d = opendir("/proc")) {
-        while (struct dirent *ent = readdir(d)) {
-          if (!std::isdigit(static_cast<unsigned char>(ent->d_name[0])))
-            continue;
-          int pid = std::atoi(ent->d_name);
-          if (pid <= 0)
-            continue;
-          std::string comm = readProcCommLower(pid);
-          if (openTerms.count(comm)) {
-            termPids[comm].push_back(pid);
-          }
-        }
-        closedir(d);
-      }
-    }
-
-    for (const auto &kv : termPids) {
-      for (int pid : kv.second) {
-        if (terminalPidHasBusyCommand(pid)) {
-          nextBusy.insert(kv.first);
-          break;
-        }
-      }
-    }
-  }
-
-  if (nextBusy != busyTerminals_) {
-    busyTerminals_ = std::move(nextBusy);
-    recomputeEffectiveProgress(true);
-  }
-}
-
-void ProgressTracker::tick(
-    uint64_t nowMs, const std::vector<std::shared_ptr<ToplevelInfo>> &toplevels,
-    const HyprlandClient &hypr, bool anyDockVisible) {
-  bool openTerm = hasOpenTerminal(toplevels);
-  if (!openTerm) {
-    if (!busyTerminals_.empty()) {
-      busyTerminals_.clear();
-      recomputeEffectiveProgress(true);
-    }
-    return;
-  }
-  if (!anyDockVisible)
-    return;
-
-  if (lastTermCheckMs_ == 0 ||
-      (nowMs - lastTermCheckMs_) >= kTerminalPollIntervalMs) {
-    lastTermCheckMs_ = nowMs;
-    checkActiveTerminals(toplevels, hypr);
-  }
-}
-
-uint64_t ProgressTracker::nextWakeupMs(
-    uint64_t nowMs, const std::vector<std::shared_ptr<ToplevelInfo>> &toplevels,
-    bool anyDockVisible) const {
-  if (!anyDockVisible || !hasOpenTerminal(toplevels)) {
-    return UINT64_MAX;
-  }
-  uint64_t due = (lastTermCheckMs_ == 0)
-                     ? nowMs
-                     : (lastTermCheckMs_ + kTerminalPollIntervalMs);
-  return (due <= nowMs) ? 0 : (due - nowMs);
-}
-
 void ProgressTracker::recomputeEffectiveProgress(bool notify) {
   std::unordered_map<std::string, ProgressInfo> next;
 
-  // 1. Lowest priority: terminal busy, browser downloads, GTK Busy
-  for (const auto &term : busyTerminals_) {
-    next[term] = ProgressInfo{-1.0, true, true};
-  }
-  if (hasChromeDownload_) {
-    next["google-chrome"] = ProgressInfo{-1.0, true, true};
-  }
-  if (hasFirefoxDownload_) {
-    next["firefox"] = ProgressInfo{-1.0, true, true};
-  }
-  for (const auto &kv : gtkBusyBySender_) {
-    if (!kv.second.empty()) {
-      next[kv.second] = ProgressInfo{-1.0, true, true};
-      next["org.gnome." + kv.second] = ProgressInfo{-1.0, true, true};
-    }
-  }
-
-  // 2. Medium priority: KDE JobViewV2 transfers
+  // 1. KDE JobViewV2 transfers
   for (const auto &kv : kdeJobs_) {
     if (kv.second.info.active) {
       next[kv.second.appId] = kv.second.info;
     }
   }
 
-  // 3. Highest priority: Unity LauncherEntry & explicit
+  // 2. Highest priority: Unity LauncherEntry & explicit
   // org.quickshell.DockProgress CLI calls
   for (const auto &kv : explicitProgress_) {
     if (kv.second.active) {
@@ -778,34 +298,6 @@ std::string ProgressTracker::serializeStateJson() const {
         {"indeterminate", kv.second.indeterminate}};
   }
   return j.dump();
-}
-
-std::string ProgressTracker::resolveSenderComm(const std::string &sender) {
-  if (sender.empty() || !bus_)
-    return "";
-  if (auto it = senderCommCache_.find(sender); it != senderCommCache_.end()) {
-    return it->second;
-  }
-  GVariant *ret = g_dbus_connection_call_sync(
-      bus_, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-      "org.freedesktop.DBus", "GetConnectionUnixProcessID",
-      g_variant_new("(s)", sender.c_str()), G_VARIANT_TYPE("(u)"),
-      G_DBUS_CALL_FLAGS_NONE, 150, nullptr, nullptr);
-  if (!ret)
-    return "";
-  guint32 pid = 0;
-  g_variant_get(ret, "(u)", &pid);
-  g_variant_unref(ret);
-  if (pid == 0)
-    return "";
-
-  std::string comm = readProcCommLower(static_cast<int>(pid));
-  if (!comm.empty()) {
-    if (senderCommCache_.size() >= 64)
-      senderCommCache_.clear();
-    senderCommCache_[sender] = comm;
-  }
-  return comm;
 }
 
 void ProgressTracker::removeKdeJob(const std::string &path, bool notify) {
@@ -838,11 +330,16 @@ void ProgressTracker::onDockMethodCall(GDBusConnection *, const gchar *,
     if (!key.empty()) {
       if (!vis || prog < -1.0) {
         self->explicitProgress_.erase(key);
-      } else {
+        self->unitySenderByAppId_.erase(key);
+      } else if (self->explicitProgress_.find(key) !=
+                     self->explicitProgress_.end() ||
+                 self->explicitProgress_.size() < kMaxExplicitEntries) {
         bool ind = (prog < 0.0);
         self->explicitProgress_[key] =
             ProgressInfo{ind ? -1.0 : std::clamp(prog, 0.0, 1.0), ind, true};
+        self->unitySenderByAppId_.erase(key);
       }
+      self->updateNameOwnerWatch();
       self->recomputeEffectiveProgress(true);
     }
     g_dbus_method_invocation_return_value(invocation, nullptr);
@@ -854,9 +351,14 @@ void ProgressTracker::onDockMethodCall(GDBusConnection *, const gchar *,
     if (!key.empty()) {
       if (!vis) {
         self->explicitProgress_.erase(key);
-      } else {
+        self->unitySenderByAppId_.erase(key);
+      } else if (self->explicitProgress_.find(key) !=
+                     self->explicitProgress_.end() ||
+                 self->explicitProgress_.size() < kMaxExplicitEntries) {
         self->explicitProgress_[key] = ProgressInfo{-1.0, true, true};
+        self->unitySenderByAppId_.erase(key);
       }
+      self->updateNameOwnerWatch();
       self->recomputeEffectiveProgress(true);
     }
     g_dbus_method_invocation_return_value(invocation, nullptr);
@@ -866,6 +368,8 @@ void ProgressTracker::onDockMethodCall(GDBusConnection *, const gchar *,
     std::string key = normalizeProgressAppId(appId);
     if (!key.empty()) {
       self->explicitProgress_.erase(key);
+      self->unitySenderByAppId_.erase(key);
+      self->updateNameOwnerWatch();
       self->recomputeEffectiveProgress(true);
     }
     g_dbus_method_invocation_return_value(invocation, nullptr);
@@ -903,6 +407,14 @@ void ProgressTracker::onJobServerMethodCall(
     appId = normalizeProgressAppId(appIconName);
   if (appId.empty())
     appId = "job";
+
+  if (self->kdeJobs_.size() >= kMaxKdeJobs) {
+    auto oldest = self->kdeJobs_.begin();
+    if (oldest->second.regId != 0) {
+      g_dbus_connection_unregister_object(conn, oldest->second.regId);
+    }
+    self->kdeJobs_.erase(oldest);
+  }
 
   uint64_t jid = self->nextJobId_++;
   std::string path = "/JobViewServer/Job_" + std::to_string(jid);
@@ -992,7 +504,7 @@ void ProgressTracker::onJobViewMethodCall(
   }
 }
 
-void ProgressTracker::onUnitySignal(GDBusConnection *, const gchar *,
+void ProgressTracker::onUnitySignal(GDBusConnection *, const gchar *senderName,
                                     const gchar *, const gchar *, const gchar *,
                                     GVariant *parameters, gpointer userData) {
   auto *self = static_cast<ProgressTracker *>(userData);
@@ -1040,56 +552,18 @@ void ProgressTracker::onUnitySignal(GDBusConnection *, const gchar *,
   if ((hasVisible && !progressVisible) ||
       (!hasVisible && prog < 0.0 && !indeterminateProp)) {
     self->explicitProgress_.erase(appId);
+    self->unitySenderByAppId_.erase(appId);
   } else if (progressVisible) {
+    if (self->explicitProgress_.find(appId) == self->explicitProgress_.end() &&
+        self->explicitProgress_.size() >= kMaxExplicitEntries) {
+      return;
+    }
     bool ind = (prog < 0.0) || (prog == 0.0 && indeterminateProp);
     self->explicitProgress_[appId] =
         ProgressInfo{ind ? -1.0 : std::clamp(prog, 0.0, 1.0), ind, true};
-  }
-  self->recomputeEffectiveProgress(true);
-}
-
-void ProgressTracker::onGtkPropertiesChanged(
-    GDBusConnection *, const gchar *senderName, const gchar *, const gchar *,
-    const gchar *, GVariant *parameters, gpointer userData) {
-  auto *self = static_cast<ProgressTracker *>(userData);
-  if (!senderName || !*senderName)
-    return;
-  if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(sa{sv}as)")))
-    return;
-
-  const gchar *iface = nullptr;
-  GVariantIter *iter = nullptr;
-  g_variant_get(parameters, "(&sa{sv}as)", &iface, &iter, nullptr);
-  if (!iface || std::strcmp(iface, "org.gtk.Application") != 0) {
-    if (iter)
-      g_variant_iter_free(iter);
-    return;
-  }
-
-  bool foundBusy = false;
-  bool isBusy = false;
-  const gchar *key = nullptr;
-  GVariant *val = nullptr;
-  while (iter && g_variant_iter_loop(iter, "{&sv}", &key, &val)) {
-    if (key && std::strcmp(key, "Busy") == 0 && val &&
-        g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
-      foundBusy = true;
-      isBusy = g_variant_get_boolean(val);
+    if (senderName && *senderName) {
+      self->unitySenderByAppId_[appId] = senderName;
     }
-  }
-  if (iter)
-    g_variant_iter_free(iter);
-  if (!foundBusy)
-    return;
-
-  std::string sender(senderName);
-  if (isBusy) {
-    std::string comm = self->resolveSenderComm(sender);
-    if (!comm.empty()) {
-      self->gtkBusyBySender_[sender] = comm;
-    }
-  } else {
-    self->gtkBusyBySender_.erase(sender);
   }
   self->updateNameOwnerWatch();
   self->recomputeEffectiveProgress(true);
@@ -1100,6 +574,8 @@ void ProgressTracker::onNameOwnerChanged(GDBusConnection *, const gchar *,
                                          const gchar *, GVariant *parameters,
                                          gpointer userData) {
   auto *self = static_cast<ProgressTracker *>(userData);
+  if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(sss)")))
+    return;
   const gchar *name = nullptr;
   const gchar *oldOwner = nullptr;
   const gchar *newOwner = nullptr;
@@ -1108,9 +584,19 @@ void ProgressTracker::onNameOwnerChanged(GDBusConnection *, const gchar *,
     return;
 
   std::string vanished(oldOwner);
-  self->senderCommCache_.erase(vanished);
+  bool changed = false;
 
-  bool changed = (self->gtkBusyBySender_.erase(vanished) > 0);
+  for (auto it = self->unitySenderByAppId_.begin();
+       it != self->unitySenderByAppId_.end();) {
+    if (it->second == vanished) {
+      self->explicitProgress_.erase(it->first);
+      it = self->unitySenderByAppId_.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
+
   std::vector<std::string> deadJobs;
   for (const auto &kv : self->kdeJobs_) {
     if (kv.second.sender == vanished) {
@@ -1133,62 +619,8 @@ void ProgressTracker::onNameOwnerChanged(GDBusConnection *, const gchar *,
   }
 }
 
-ProgressInfo ProgressTracker::getProgressFromTitle(const std::string &title) {
-  ProgressInfo none;
-  if (title.empty())
-    return none;
-
-  double pct = 0.0;
-  if (parseTitlePercentage(title, pct)) {
-    return {pct / 100.0, false, true};
-  }
-
-  static constexpr std::string_view kBusyWords[] = {
-      "downloading", "uploading",    "compiling",  "building",
-      "copying",     "transferring", "extracting", "installing"};
-  for (auto w : kBusyWords) {
-    if (containsAsciiWordIcase(title, w, false)) {
-      return {-1.0, true, true};
-    }
-  }
-
-  static constexpr std::string_view kCliWords[] = {
-      "dnf",   "dnf5", "rpm",    "apt",   "apt-get", "pacman",
-      "yay",   "paru", "zypper", "curl",  "wget",    "rsync",
-      "git",   "make", "ninja",  "cargo", "pip",     "pip2",
-      "pip3",  "npm",  "yarn",   "pnpm",  "ffmpeg",  "tar",
-      "unzip", "gzip", "bzip2",  "xz",    "dd"};
-  for (auto cmd : kCliWords) {
-    if (containsAsciiWordIcase(title, cmd, true)) {
-      return {-1.0, true, true};
-    }
-  }
-  return none;
-}
-
-ProgressInfo ProgressTracker::getCachedToplevelTitleProgress(
-    const std::shared_ptr<ToplevelInfo> &tl) {
-  if (!tl || tl->title.empty())
-    return ProgressInfo{};
-  if (tl->hasCachedTitleProgress && tl->cachedProgressTitle == tl->title) {
-    return tl->cachedTitleProgress;
-  }
-  tl->cachedProgressTitle = tl->title;
-  tl->cachedTitleProgress = getProgressFromTitle(tl->title);
-  tl->hasCachedTitleProgress = true;
-  return tl->cachedTitleProgress;
-}
-
 ProgressInfo ProgressTracker::getProgress(const TaskbarAppEntry &entry,
                                           const std::string &desktopId) const {
-  for (const auto &tl : entry.toplevels) {
-    if (!tl || tl->title.empty())
-      continue;
-    ProgressInfo tp = getCachedToplevelTitleProgress(tl);
-    if (tp.active)
-      return tp;
-  }
-
   if (progressMap_.empty()) {
     return ProgressInfo{};
   }

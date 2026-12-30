@@ -50,12 +50,34 @@ void testTaskbarAndUriHelpers() {
   CHECK(ldock::extractSingleLocalPath(uris).empty());
 }
 
-void testProgressParsing() {
-  auto p1 = ldock::ProgressTracker::getProgressFromTitle("Downloading 64%");
-  CHECK(p1.active && !p1.indeterminate && std::abs(p1.progress - 0.64) < 0.01);
+void testExplicitProgressAndUriSecurity() {
+  ldock::ProgressTracker tracker;
+  auto makeEntry = [](const std::string &appId, const std::string &title) {
+    ldock::TaskbarAppEntry e;
+    e.appId = appId;
+    auto tl = std::make_shared<ldock::ToplevelInfo>();
+    tl->appId = appId;
+    tl->title = title;
+    e.toplevels.push_back(std::move(tl));
+    return e;
+  };
+  CHECK(!tracker.getProgress(makeEntry("firefox", "Downloading 64%"), "firefox")
+             .active);
+  CHECK(!tracker
+             .getProgress(makeEntry("firefox", "100% - Mozilla Firefox"),
+                          "firefox")
+             .active);
+  CHECK(!tracker.getProgress(makeEntry("kitty", "kitty - make -j16"), "kitty")
+             .active);
 
-  auto p2 = ldock::ProgressTracker::getProgressFromTitle("plain window title");
-  CHECK(!p2.active);
+  CHECK(ldock::decodeFileUri("file:///tmp/My%20Folder/") == "/tmp/My Folder");
+  CHECK(ldock::decodeFileUri("file://localhost/tmp/test.txt") ==
+        "/tmp/test.txt");
+  CHECK(ldock::decodeFileUri("https://evil.example/payload").empty());
+  CHECK(ldock::decodeFileUri("--preserve=all").empty());
+  CHECK(ldock::decodeFileUri("-rf").empty());
+  CHECK(ldock::decodeFileUri("file:///tmp/evil%00.png").empty());
+  CHECK(ldock::decodeFileUri("file:///tmp/%-1bad") == "/tmp/%-1bad");
 }
 
 void testSnapAnimationsAndIpcPath() {
@@ -133,7 +155,7 @@ void testThemeAndSnapshots() {
     ldock::ui::FolderPopup::buildDeclarativePopup(
         ui, "Downloads", files, icons, true, true, false, true, 210.0, 1.0,
         false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {});
+        {}, {}, {}, {}, {}, 1.0, {200.0, 310.0});
     ui.endFrame(painter);
 
     std::string outPath =
@@ -141,19 +163,19 @@ void testThemeAndSnapshots() {
     CHECK(painter.savePng(outPath));
     CHECK(painter.samplePixel(200, 180).a > 0.5);
 
-    // Partial and zero vertical clip reveals must render cleanly without crashing.
+    // Partial and zero pivot clip reveals must render cleanly without crashing.
     ui.beginFrame(400, 320, 16.0, theme);
     ldock::ui::FolderPopup::buildDeclarativePopup(
         ui, "Downloads", files, icons, true, true, false, true, 210.0, 0.5,
         false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {});
+        {}, {}, {}, {}, {}, 0.5, {200.0, 310.0});
     ui.endFrame(painter);
 
     ui.beginFrame(400, 320, 32.0, theme);
     ldock::ui::FolderPopup::buildDeclarativePopup(
         ui, "Downloads", files, icons, true, true, false, true, 210.0, 0.0,
         false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
-        {}, {}, {});
+        {}, {}, {}, {}, {}, 0.0, {200.0, 310.0});
     ui.endFrame(painter);
   }
 }
@@ -162,7 +184,7 @@ void testThemeAndSnapshots() {
 
 int main() {
   testTaskbarAndUriHelpers();
-  testProgressParsing();
+  testExplicitProgressAndUriSecurity();
   testSnapAnimationsAndIpcPath();
   testThemeAndSnapshots();
   if (gFailures > 0) {
