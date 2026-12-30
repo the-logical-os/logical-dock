@@ -26,6 +26,8 @@ static std::string urlDecode(const std::string &in) {
   std::string out;
   out.reserve(in.size());
   for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '\0')
+      return {};
     if (in[i] == '%' && i + 2 < in.size()) {
       auto hexVal = [](char c) -> int {
         if (c >= '0' && c <= '9')
@@ -39,7 +41,10 @@ static std::string urlDecode(const std::string &in) {
       int h = hexVal(in[i + 1]);
       int l = hexVal(in[i + 2]);
       if (h >= 0 && l >= 0) {
-        out.push_back(static_cast<char>((h << 4) | l));
+        unsigned char byte = static_cast<unsigned char>((h << 4) | l);
+        if (byte == 0)
+          return {};
+        out.push_back(static_cast<char>(byte));
         i += 2;
         continue;
       }
@@ -447,19 +452,24 @@ void TaskbarApps::rebuild(
     cachedIgnoredPatterns_ = patterns;
     cachedIgnoredRegexes_.clear();
     for (const auto &pat : patterns) {
+      if (pat.size() > 256)
+        continue;
       try {
         cachedIgnoredRegexes_.emplace_back(pat, std::regex_constants::icase);
-      } catch (...) {
+      } catch (const std::regex_error &) {
       }
     }
   }
 
   auto isIgnored = [&](const std::string &appId) {
-    if (cachedIgnoredRegexes_.empty())
+    if (cachedIgnoredRegexes_.empty() || appId.size() > 512)
       return false;
     for (const auto &re : cachedIgnoredRegexes_) {
-      if (std::regex_search(appId, re))
-        return true;
+      try {
+        if (std::regex_search(appId, re))
+          return true;
+      } catch (const std::regex_error &) {
+      }
     }
     return false;
   };

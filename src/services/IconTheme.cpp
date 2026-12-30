@@ -456,6 +456,8 @@ std::string IconTheme::resolveIconPath(const std::string &nameOrPath) {
     return it->second;
 
   if (key[0] == '/') {
+    if (pathCache_.size() >= 1024)
+      pathCache_.clear();
     if (isRegularFileFast(key)) {
       pathCache_[key] = key;
       return key;
@@ -473,6 +475,8 @@ std::string IconTheme::resolveIconPath(const std::string &nameOrPath) {
 
   std::string found = findInSearchDirs(stem);
   if (!found.empty()) {
+    if (pathCache_.size() >= 1024)
+      pathCache_.clear();
     pathCache_[key] = found;
     return found;
   }
@@ -480,11 +484,15 @@ std::string IconTheme::resolveIconPath(const std::string &nameOrPath) {
   for (const char *ext : {".svg", ".png", ""}) {
     std::string pix = std::string("/usr/share/pixmaps/") + stem + ext;
     if (isRegularFileFast(pix)) {
+      if (pathCache_.size() >= 1024)
+        pathCache_.clear();
       pathCache_[key] = pix;
       return pix;
     }
   }
 
+  if (pathCache_.size() >= 1024)
+    pathCache_.clear();
   pathCache_[key] = "";
   return "";
 }
@@ -513,10 +521,10 @@ ltk::Image IconTheme::getMonochromeIcon(const std::string &nameOrPath,
                                         int pixelSize, const Color &primary) {
   if (pixelSize <= 0)
     return {};
-  char keyBuf[256];
-  std::snprintf(keyBuf, sizeof(keyBuf), "%s#%d#%.3f_%.3f_%.3f",
-                nameOrPath.c_str(), pixelSize, primary.r, primary.g, primary.b);
-  std::string key(keyBuf);
+  char rgbBuf[64];
+  std::snprintf(rgbBuf, sizeof(rgbBuf), "#%d#%.3f_%.3f_%.3f", pixelSize,
+                primary.r, primary.g, primary.b);
+  std::string key = nameOrPath + rgbBuf;
   if (auto it = monoCache_.find(key); it != monoCache_.end())
     return it->second;
 
@@ -579,6 +587,8 @@ ltk::Image IconTheme::getImageThumbnail(const std::string &imagePath,
 
   ltk::Image img = ltk::Image::fromFile(imagePath, pixelSize * 2, pixelSize * 2);
   if (!img) {
+    if (thumbFailedKeys_.size() >= 1024)
+      thumbFailedKeys_.clear();
     thumbFailedKeys_.insert(key);
     return {};
   }

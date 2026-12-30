@@ -84,15 +84,38 @@ std::string HyprlandClient::sendCommand(const std::string &cmd) const {
     return "";
   }
 
-  ssize_t written = write(fd, cmd.data(), cmd.size());
-  (void)written;
+  struct timeval tv{};
+  tv.tv_sec = 0;
+  tv.tv_usec = 150000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  size_t off = 0;
+  while (off < cmd.size()) {
+    ssize_t n = send(fd, cmd.data() + off, cmd.size() - off, MSG_NOSIGNAL);
+    if (n > 0) {
+      off += static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      close(fd);
+      return "";
+    }
+  }
+
+  constexpr size_t kMaxResponseBytes = 4 * 1024 * 1024;
   std::string response;
   char buf[8192];
-  while (true) {
-    ssize_t n = read(fd, buf, sizeof(buf));
-    if (n <= 0)
+  while (response.size() < kMaxResponseBytes) {
+    ssize_t n =
+        read(fd, buf, std::min(sizeof(buf), kMaxResponseBytes - response.size()));
+    if (n > 0) {
+      response.append(buf, static_cast<size_t>(n));
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
       break;
-    response.append(buf, n);
+    }
   }
   close(fd);
   return response;
@@ -140,6 +163,8 @@ void HyprlandClient::processEvents() {
   }
   if (start > 0) {
     eventBuf_.erase(0, start);
+  } else if (eventBuf_.size() > 262144) {
+    eventBuf_.clear();
   }
 
   if (needRefresh) {

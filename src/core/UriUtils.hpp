@@ -1,7 +1,7 @@
 #pragma once
 
+#include <cctype>
 #include <cstdio>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,24 +27,51 @@ inline std::vector<std::string> parseUriList(std::string_view raw) {
   return uris;
 }
 
+inline int uriHexVal(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
 inline std::string decodeFileUri(std::string_view uri) {
-  std::string p(uri);
-  if (p.rfind("file://", 0) == 0)
-    p = p.substr(7);
-  std::string decoded;
-  decoded.reserve(p.size());
-  for (size_t i = 0; i < p.size(); ++i) {
-    if (p[i] == '%' && i + 2 < p.size()) {
-      char hex[3] = {p[i + 1], p[i + 2], '\0'};
-      int v = 0;
-      if (std::sscanf(hex, "%x", &v) == 1) {
-        decoded.push_back(static_cast<char>(v));
-        i += 2;
-        continue;
-      }
-    }
-    decoded.push_back(p[i]);
+  if (uri.empty())
+    return {};
+  std::string_view rawPath;
+  if (uri.front() == '/') {
+    rawPath = uri;
+  } else if (uri.rfind("file:///", 0) == 0) {
+    rawPath = uri.substr(7);
+  } else if (uri.rfind("file://localhost/", 0) == 0) {
+    rawPath = uri.substr(16);
+  } else {
+    return {};
   }
+
+  std::string decoded;
+  decoded.reserve(rawPath.size());
+  for (size_t i = 0; i < rawPath.size(); ++i) {
+    if (rawPath[i] == '\0')
+      return {};
+    if (rawPath[i] == '%' && i + 2 < rawPath.size() &&
+        std::isxdigit(static_cast<unsigned char>(rawPath[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(rawPath[i + 2]))) {
+      int hi = uriHexVal(rawPath[i + 1]);
+      int lo = uriHexVal(rawPath[i + 2]);
+      unsigned char byte = static_cast<unsigned char>((hi << 4) | lo);
+      if (byte == 0)
+        return {};
+      decoded.push_back(static_cast<char>(byte));
+      i += 2;
+      continue;
+    }
+    decoded.push_back(rawPath[i]);
+  }
+  if (decoded.empty() || decoded.front() != '/')
+    return {};
   while (decoded.size() > 1 && decoded.back() == '/')
     decoded.pop_back();
   return decoded;
