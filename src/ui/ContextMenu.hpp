@@ -91,6 +91,7 @@ private:
   bool show_ = false;
   bool visible_ = false;
   bool closing_ = false;
+  bool revealPendingStart_ = false;
   SpringValue revealProgress_{0.0};
   SpringValue revealAlpha_{0.0};
 

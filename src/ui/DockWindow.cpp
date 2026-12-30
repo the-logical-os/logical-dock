@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <malloc.h>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -241,7 +240,8 @@ DockWindow::DockWindow(ltk::wayland::AppLoop &wl,
                        ltk::wayland::OutputInfo *output)
     : wl_(wl), toplevels_(toplevels), cfg_(cfg), icons_(icons),
       desktop_(desktop), taskbar_(taskbar), hypr_(hypr), progress_(progress),
-      output_(output), dockSurface_(wl), dockHost_(wl, dockSurface_, cfg.theme()),
+      wlOutput_(output ? output->output : nullptr), dockSurface_(wl),
+      dockHost_(wl, dockSurface_, cfg.theme()),
       dragOverlaySurface_(wl),
       dragOverlayHost_(wl, dragOverlaySurface_, cfg.theme()),
       previewPopup_(wl, toplevels, cfg, icons, desktop),
@@ -284,15 +284,13 @@ DockWindow::DockWindow(ltk::wayland::AppLoop &wl,
     if (hostEnter)
       hostEnter(x, y);
     dockHovered_ = true;
-    if (isResizingDock_) {
-      desiredCursor_ = ltk::wayland::CursorKind::ResizeNS;
-      wl_.setCursor(desiredCursor_);
-    } else if (isDraggingApp_) {
-      desiredCursor_ = ltk::wayland::CursorKind::Grabbing;
-      wl_.setCursor(desiredCursor_);
-    } else {
-      desiredCursor_ = ltk::wayland::CursorKind::Default;
-    }
+    auto targetCursor = isResizingDock_
+                            ? ltk::wayland::CursorKind::ResizeNS
+                            : (isDraggingApp_
+                                   ? ltk::wayland::CursorKind::Grabbing
+                                   : ltk::wayland::CursorKind::Default);
+    desiredCursor_ = targetCursor;
+    wl_.setCursor(targetCursor);
     handlePointerMotion(x, y);
   };
 
@@ -390,7 +388,8 @@ void DockWindow::computeDesiredSurfaceSize(int &outW, int &outH) const {
   computeSlots(tgtSlots, bgX, tgtBgW, bgY, bgH, appsX, appsW, true);
   double maxBgW = std::max(curBgW, tgtBgW);
 
-  int scrW = (output_ && output_->width > 0) ? output_->width : 1920;
+  const auto *outInfo = liveOutput();
+  int scrW = (outInfo && outInfo->width > 0) ? outInfo->width : 1920;
   int rawW = static_cast<int>(std::ceil(maxBgW + 64.0));
   int quantW = ((rawW + 63) / 64) * 64;
   outW = std::min(scrW, std::max(320, quantW));
@@ -418,8 +417,9 @@ void DockWindow::syncSurfaceSize() {
 }
 
 double DockWindow::slotScreenCenterX(const LayoutSlot &s) const {
-  int scrW =
-      (output_ && output_->width > 0) ? output_->width : dockSurface_.width();
+  const auto *outInfo = liveOutput();
+  int scrW = (outInfo && outInfo->width > 0) ? outInfo->width
+                                             : dockSurface_.width();
   int surfW = dockSurface_.width() > 0 ? dockSurface_.width() : scrW;
   double originX = (scrW - surfW) * 0.5;
   return originX + s.rect.x + s.rect.w * 0.5;
@@ -436,7 +436,6 @@ void DockWindow::createSurface() {
   lcfg.ns = "logical-dock";
   lcfg.keyboard = ltk::wayland::KeyboardInteractivity::None;
   dockSurface_.create(lcfg);
-  updateInputRegionAndExclusiveZone();
 }
 
 double DockWindow::effectiveDockHeight() const {
@@ -658,10 +657,10 @@ void DockWindow::updateTooltipState(
     tooltipSlotKey_ = nextKey;
     tooltipText_ = nextText;
     tooltipCenterX_ = nextCenterX;
-    tooltipProgress_.animateTo(1.0, SpringSpec::fastEffects(), nowMs);
+    tooltipProgress_.animateTo(1.0, SpringSpec::defaultEffects(), nowMs);
   } else {
     tooltipSlotKey_.clear();
-    tooltipProgress_.animateTo(0.0, SpringSpec::fastEffects(), nowMs);
+    tooltipProgress_.animateTo(0.0, SpringSpec::defaultEffects(), nowMs);
   }
 }
 
@@ -723,23 +722,6 @@ void DockWindow::onToplevelTitleChanged(
   if (!tl)
     return;
   previewPopup_.onToplevelTitleChanged(tl->id, tl->title);
-
-  bool relevant = false;
-  for (const auto &e : taskbar_.dockEntries()) {
-    for (const auto &etl : e.toplevels) {
-      if (etl && etl->id == tl->id) {
-        relevant = true;
-        break;
-      }
-    }
-    if (relevant)
-      break;
-  }
-  if (relevant) {
-    uint64_t now = lcore::steadyNowMs();
-    if (syncProgressAnimations(now) && isRevealedOnScreen())
-      dockHost_.requestRedraw();
-  }
 }
 
 void DockWindow::onProgressUpdated(uint64_t nowMs) {
@@ -793,8 +775,9 @@ void DockWindow::computeSlots(std::vector<LayoutSlot> &outSlots,
   double tileSize = 42.0 * scale;
   bool squircle = cfg.squircleTiles;
 
+  const auto *outInfo = liveOutput();
   int surfW = dockSurface_.width() > 0 ? dockSurface_.width()
-                                       : (output_ ? output_->width : 1920);
+                                       : (outInfo ? outInfo->width : 1920);
   int surfH = dockSurface_.height() > 0 ? dockSurface_.height() : 161;
 
   double activeH =
@@ -909,7 +892,7 @@ void DockWindow::computeSlots(std::vector<LayoutSlot> &outSlots,
 
 void DockWindow::updateInputRegionAndExclusiveZone(
     const Rect *precomputedBgRect) {
-  if (!dockSurface_.isCreated())
+  if (!dockSurface_.isCreated() || !dockSurface_.isConfigured())
     return;
   const auto &cfg = cfg_.config();
   bool changed = false;
@@ -961,15 +944,15 @@ void DockWindow::updateInputRegionAndExclusiveZone(
 
   if (dockSurface_.setInputRect(rx, ry, rw, rh))
     changed = true;
-  if (changed)
+  if (changed && !dockSurface_.isDirty())
     dockSurface_.commit();
 }
 
 void DockWindow::tick(uint64_t nowMs) {
+  const double nowF = lcore::steadyNowMsF();
   if (startupStaggerActive_ &&
       (ltk::snapAnimations() || (nowMs - startupMs_) >= 1200)) {
     startupStaggerActive_ = false;
-    malloc_trim(0);
   }
 
   if (dndActivateDueMs_ > 0 && nowMs >= dndActivateDueMs_) {
@@ -1012,11 +995,11 @@ void DockWindow::tick(uint64_t nowMs) {
   if (!isResizingDock_) {
     if (std::abs(bottomMarginAnim_.target() - targetBottomOffset) > 0.2) {
       bottomMarginAnim_.animateTo(targetBottomOffset, SpringSpec::PixelSmooth(),
-                                  nowMs);
+                                  nowF);
       anim = true;
       layoutAnim = true;
     }
-    if (bottomMarginAnim_.update(nowMs)) {
+    if (bottomMarginAnim_.update(nowF)) {
       anim = true;
       layoutAnim = true;
     }
@@ -1025,25 +1008,25 @@ void DockWindow::tick(uint64_t nowMs) {
     layoutAnim = true;
   }
 
-  if (effectiveHeightAnim_.update(nowMs)) {
+  if (effectiveHeightAnim_.update(nowF)) {
     anim = true;
     layoutAnim = true;
   }
-  if (searchWidthAnim_.update(nowMs)) {
+  if (searchWidthAnim_.update(nowF)) {
     anim = true;
     layoutAnim = true;
   }
-  if (appsExtraWidthAnim_.update(nowMs)) {
+  if (appsExtraWidthAnim_.update(nowF)) {
     anim = true;
     layoutAnim = true;
   }
-  anim |= folderPlaceholderX_.update(nowMs);
-  anim |= folderPlaceholderOpacity_.update(nowMs);
-  anim |= tooltipProgress_.update(nowMs);
+  anim |= folderPlaceholderX_.update(nowF);
+  anim |= folderPlaceholderOpacity_.update(nowF);
+  anim |= tooltipProgress_.update(nowF);
 
   if (dragSnapActive_) {
-    bool sx = dragSnapX_.update(nowMs);
-    bool sy = dragSnapY_.update(nowMs);
+    bool sx = dragSnapX_.update(nowF);
+    bool sy = dragSnapY_.update(nowF);
     dragOverlayX_ = dragSnapX_.value();
     dragOverlayY_ = dragSnapY_.value();
     if (!sx && !sy) {
@@ -1073,8 +1056,8 @@ void DockWindow::tick(uint64_t nowMs) {
     }
   }
   if (dragPoofActive_) {
-    bool ps = poofScale_.update(nowMs);
-    bool po = poofOpacity_.update(nowMs);
+    bool ps = poofScale_.update(nowF);
+    bool po = poofOpacity_.update(nowF);
     if (!ps && !po) {
       dragPoofActive_ = false;
       dragOutsideDock_ = false;
@@ -1092,29 +1075,29 @@ void DockWindow::tick(uint64_t nowMs) {
     if (e.appId == "SEPARATOR")
       continue;
     auto &st = animForKey(e.appId, i, nowMs);
-    anim |= st.entranceY.update(nowMs);
-    anim |= st.entranceOpacity.update(nowMs);
-    anim |= st.entranceScale.update(nowMs);
-    anim |= st.shiftX.update(nowMs);
-    anim |= st.iconY.update(nowMs);
-    anim |= st.iconScale.update(nowMs);
-    anim |= st.progressWidth.update(nowMs);
-    anim |= st.rippleRadius.update(nowMs);
-    anim |= st.rippleOpacity.update(nowMs);
+    anim |= st.entranceY.update(nowF);
+    anim |= st.entranceOpacity.update(nowF);
+    anim |= st.entranceScale.update(nowF);
+    anim |= st.shiftX.update(nowF);
+    anim |= st.iconY.update(nowF);
+    anim |= st.iconScale.update(nowF);
+    anim |= st.progressWidth.update(nowF);
+    anim |= st.rippleRadius.update(nowF);
+    anim |= st.rippleOpacity.update(nowF);
 
     if (st.popPhase == 1 && !st.iconY.running() && !st.iconScale.running()) {
       bool running =
           !e.toplevels.empty() || (folderPopup_.activeAppId() == e.appId);
       if (running) {
-        st.iconY.animateTo(0.0, 110.0, EasingType::OutQuad, nowMs);
+        st.iconY.animateTo(0.0, 140.0, EasingType::OutQuad, nowF);
         st.popPhase = 0;
       } else {
-        st.iconScale.animateTo(0.94, 60.0, EasingType::InOutQuad, nowMs);
+        st.iconScale.animateTo(0.94, 115.0, EasingType::InOutQuad, nowF);
         st.popPhase = 2;
       }
       anim = true;
     } else if (st.popPhase == 2 && !st.iconScale.running()) {
-      st.iconScale.animateTo(1.0, 55.0, EasingType::OutQuad, nowMs);
+      st.iconScale.animateTo(1.0, 110.0, EasingType::OutQuad, nowF);
       st.popPhase = 0;
       anim = true;
     }
@@ -1122,19 +1105,19 @@ void DockWindow::tick(uint64_t nowMs) {
 
   {
     auto &st = animForKey("__apps__", -10, nowMs);
-    anim |= st.entranceY.update(nowMs);
-    anim |= st.entranceOpacity.update(nowMs);
-    anim |= st.entranceScale.update(nowMs);
-    anim |= st.iconY.update(nowMs);
-    anim |= st.iconScale.update(nowMs);
-    anim |= st.rippleRadius.update(nowMs);
-    anim |= st.rippleOpacity.update(nowMs);
+    anim |= st.entranceY.update(nowF);
+    anim |= st.entranceOpacity.update(nowF);
+    anim |= st.entranceScale.update(nowF);
+    anim |= st.iconY.update(nowF);
+    anim |= st.iconScale.update(nowF);
+    anim |= st.rippleRadius.update(nowF);
+    anim |= st.rippleOpacity.update(nowF);
     if (st.popPhase == 1 && !st.iconScale.running()) {
-      st.iconScale.animateTo(0.94, 60.0, EasingType::InOutQuad, nowMs);
+      st.iconScale.animateTo(0.94, 115.0, EasingType::InOutQuad, nowF);
       st.popPhase = 2;
       anim = true;
     } else if (st.popPhase == 2 && !st.iconScale.running()) {
-      st.iconScale.animateTo(1.0, 55.0, EasingType::OutQuad, nowMs);
+      st.iconScale.animateTo(1.0, 110.0, EasingType::OutQuad, nowF);
       st.popPhase = 0;
       anim = true;
     }
@@ -2047,7 +2030,6 @@ void DockWindow::updateDragOverlaySurface(bool forceRedraw) {
     dragOverlaySurface_.destroy();
     lastDragOverlayLeft_ = INT_MIN;
     lastDragOverlayTop_ = INT_MIN;
-    malloc_trim(0);
   } else if (need && dragOverlaySurface_.isCreated()) {
     bool posChanged =
         (left != lastDragOverlayLeft_ || top != lastDragOverlayTop_);
@@ -2263,9 +2245,10 @@ void DockWindow::handlePointerMotion(double x, double y,
       bool prevOutside = dragOutsideDock_;
       dragOutsideDock_ = outside;
 
-      int scrW = (output_ && output_->width > 0) ? output_->width
+      const auto *outInfo = liveOutput();
+      int scrW = (outInfo && outInfo->width > 0) ? outInfo->width
                                                  : dockSurface_.width();
-      int scrH = (output_ && output_->height > 0) ? output_->height : 1080;
+      int scrH = (outInfo && outInfo->height > 0) ? outInfo->height : 1080;
       double dockOriginScreenX = (scrW - dockSurface_.width()) * 0.5;
       double dockOriginScreenY =
           scrH - cachedSurfBottomOffset_ - dockSurface_.height();
@@ -2345,8 +2328,6 @@ void DockWindow::handlePointerMotion(double x, double y,
 
   if (nextSepHov)
     setDesiredCursor(ltk::wayland::CursorKind::ResizeNS);
-  else if (nextPinHov || nextSearchHov || !nextHovKey.empty())
-    setDesiredCursor(ltk::wayland::CursorKind::Pointer);
   else
     setDesiredCursor(ltk::wayland::CursorKind::Default);
 
@@ -2479,8 +2460,6 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
     updateInputRegionAndExclusiveZone();
     if (sepHovered_)
       setDesiredCursor(ltk::wayland::CursorKind::ResizeNS);
-    else if (pinHovered_ || searchHovered_ || !hoveredKey_.empty())
-      setDesiredCursor(ltk::wayland::CursorKind::Pointer);
     else
       setDesiredCursor(ltk::wayland::CursorKind::Default);
     dockHost_.requestRedraw();
@@ -2527,9 +2506,10 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
     dragFloatingActive_ = true;
     dragSnapActive_ = true;
 
-    int scrW =
-        (output_ && output_->width > 0) ? output_->width : dockSurface_.width();
-    int scrH = (output_ && output_->height > 0) ? output_->height : 1080;
+    const auto *outInfo = liveOutput();
+    int scrW = (outInfo && outInfo->width > 0) ? outInfo->width
+                                               : dockSurface_.width();
+    int scrH = (outInfo && outInfo->height > 0) ? outInfo->height : 1080;
     double dockOriginScreenX = (scrW - dockSurface_.width()) * 0.5;
     double dockOriginScreenY =
         scrH - cachedSurfBottomOffset_ - dockSurface_.height();

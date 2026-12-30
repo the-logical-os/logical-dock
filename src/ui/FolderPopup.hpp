@@ -71,7 +71,8 @@ public:
       std::function<void()> onDismissOverlay,
       std::function<void(int actionIdx)> onOverlayAction,
       std::function<void(const FileItem &, ltk::WidgetId)> onRecordItemId = {},
-      std::function<void(ltk::WidgetId)> onRecordScrollId = {});
+      std::function<void(ltk::WidgetId)> onRecordScrollId = {},
+      double revealAlpha = -1.0, ltk::Vec2 revealPivot = {-1.0, -1.0});
 
   std::function<void()> onVisibilityChanged;
 
@@ -127,7 +128,9 @@ private:
   bool visible_ = false;
   bool closing_ = false;
   bool closedByDrag_ = false;
+  bool revealPendingStart_ = false;
   SpringValue revealProgress_{0.0};
+  SpringValue revealAlpha_{0.0};
   SpringValue animBodyHeight_{140.0};
 
   std::string lastClearedAppId_;

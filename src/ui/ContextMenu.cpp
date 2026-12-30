@@ -4,12 +4,17 @@
 #include <logical-core/Time.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <csignal>
-#include <malloc.h>
 #include <poll.h>
 
 namespace ldock::ui {
+
+namespace {
+constexpr ltk::SpringSpec kPopupRevealSpring{165.0, 0.92, 0.002, 0.008};
+constexpr ltk::SpringSpec kPopupAlphaSpring{420.0, 1.0, 0.002, 0.008};
+} // namespace
 
 ContextMenu::ContextMenu(ltk::wayland::AppLoop &wl,
                          ltk::wayland::ForeignToplevelManager &toplevels,
@@ -31,12 +36,19 @@ ContextMenu::ContextMenu(ltk::wayland::AppLoop &wl,
       wl_.addDismissableSurface(surface_.wlSurface(),
                                 [this]() { close(lcore::steadyNowMs()); });
     }
+    if (revealPendingStart_ && show_ && !closing_) {
+      revealPendingStart_ = false;
+      double nowF = lcore::steadyNowMsF();
+      revealProgress_.animateFromTo(0.02, 1.0, kPopupRevealSpring, nowF);
+      revealAlpha_.animateFromTo(0.02, 1.0, kPopupAlphaSpring, nowF);
+    }
     host_.requestRedraw();
   };
   surface_.onClosed = [this]() {
     show_ = false;
     visible_ = false;
     closing_ = false;
+    revealPendingStart_ = false;
     revealProgress_.setImmediate(0.0);
     revealAlpha_.setImmediate(0.0);
     if (onVisibilityChanged)
@@ -80,21 +92,22 @@ void ContextMenu::open(zwlr_layer_surface_v1 *parentDockLayer, int anchorLocalX,
     onVisibilityChanged();
 }
 
-void ContextMenu::close(uint64_t nowMs) {
+void ContextMenu::close(uint64_t /*nowMs*/) {
   if (!show_)
     return;
   show_ = false;
+  revealPendingStart_ = false;
   if (surface_.wlSurface())
     wl_.removeDismissableSurface(surface_.wlSurface());
-  if (surface_.clearInputRegion())
-    surface_.commit();
+  surface_.clearInputRegion();
   if (!surface_.isConfigured() || ltk::snapAnimations()) {
     closeSurface();
     return;
   }
   closing_ = true;
-  revealProgress_.animateTo(0.0, SpringSpec::fastSpatial(), nowMs);
-  revealAlpha_.animateTo(0.0, SpringSpec::fastEffects(), nowMs);
+  double nowF = lcore::steadyNowMsF();
+  revealProgress_.animateTo(0.0, kPopupRevealSpring, nowF);
+  revealAlpha_.animateTo(0.0, kPopupAlphaSpring, nowF);
   if (onVisibilityChanged)
     onVisibilityChanged();
   host_.requestRedraw();
@@ -261,7 +274,9 @@ void ContextMenu::rebuildItems() {
         DesktopEntries::executeCommand(desktopEntry_->exec, desktopEntry_->path,
                                        desktopEntry_->icon, desktopEntry_->name,
                                        desktopEntry_->desktopPath);
-      } else if (!entry_.appId.empty()) {
+      } else if (!entry_.appId.empty() && entry_.appId.front() != '-' &&
+                 entry_.appId.front() != '.' &&
+                 entry_.appId.find('/') == std::string::npos) {
         DesktopEntries::execDetached({entry_.appId});
       }
       close(lcore::steadyNowMs());
@@ -283,8 +298,14 @@ void ContextMenu::rebuildItems() {
           [this]() {
             hypr_.refreshState();
             auto addrs = hypr_.addressesForApp(entry_.appId);
-            for (const auto &addr : addrs)
-              hypr_.dispatch("closewindow address:" + addr);
+            for (const auto &addr : addrs) {
+              if (addr.size() > 2 && addr.rfind("0x", 0) == 0 &&
+                  std::all_of(addr.begin() + 2, addr.end(), [](unsigned char c) {
+                    return std::isxdigit(c) != 0;
+                  })) {
+                hypr_.dispatch("closewindow address:" + addr);
+              }
+            }
             auto pids = hypr_.pidsForApp(entry_.appId);
             for (int pid : pids) {
               if (pid > 0)
@@ -351,6 +372,16 @@ void ContextMenu::buildUi(ltk::UiContext &ui) {
   const double pad = 6.0;
   const double elev = DockMetrics::kElevationMargin;
 
+  const double cardX = (ui.viewportWidth() - menuW_) * 0.5;
+  const double cardY = ui.viewportHeight() - elev - menuH_;
+  double px = cardX + menuW_ * 0.5;
+  double py = cardY + menuH_;
+  if (surface_.hasPopupPosition()) {
+    px = std::clamp(static_cast<double>(anchorLocalX_ - surface_.popupX()),
+                    cardX, cardX + menuW_);
+    py = (surface_.popupY() >= anchorLocalY_) ? cardY : (cardY + menuH_);
+  }
+
   ui.box({.width = ltk::SizeSpec::Fill(),
           .height = ltk::SizeSpec::Fill(),
           .padding = ltk::Insets::all(elev),
@@ -366,8 +397,12 @@ void ContextMenu::buildUi(ltk::UiContext &ui) {
                       .border = {1.0, theme.layer0Border},
                       .shadow = {7.0, 2.0, theme.shadowSoft},
                       .opacity = alpha,
-                      .clip = true,
-                      .heightReveal = rev},
+                      .transform = {.scaleX = 1.0,
+                                    .scaleY = 1.0,
+                                    .hasAbsolutePivot = true,
+                                    .pivot = {px, py},
+                                    .clipReveal = rev},
+                      .clip = true},
                      [&]() {
                        for (size_t i = 0; i < items_.size(); ++i) {
                          const auto &it = items_[i];
@@ -410,7 +445,6 @@ void ContextMenu::buildUi(ltk::UiContext &ui) {
 
                          ltk::InteractOpts interact;
                          interact.enabled = show_ && !closing_;
-                         interact.cursor = ltk::Cursor::Pointer;
                          interact.onHover = [&hov](bool h) { hov = h; };
                          interact.onPress = [&prs](bool p) { prs = p; };
                          interact.onClick = [this, i]() {
@@ -484,16 +518,20 @@ void ContextMenu::openSurface(uint64_t nowMs) {
   } else if (!surface_.reposition(pcfg)) {
     closeSurface();
     surface_.create(pcfg);
-  } else if (surface_.setInputRect(pcfg.inputRect.x, pcfg.inputRect.y,
-                                   pcfg.inputRect.w, pcfg.inputRect.h)) {
-    surface_.commit();
+  } else {
+    surface_.setInputRect(pcfg.inputRect.x, pcfg.inputRect.y,
+                          pcfg.inputRect.w, pcfg.inputRect.h);
   }
 
   closing_ = false;
-  double startR = visible_ ? std::clamp(revealProgress_.value(), 0.0, 1.0) : 0.0;
-  double startA = visible_ ? std::clamp(revealAlpha_.value(), 0.0, 1.0) : 0.0;
-  revealProgress_.animateFromTo(startR, 1.0, SpringSpec::fastSpatial(), nowMs);
-  revealAlpha_.animateFromTo(startA, 1.0, SpringSpec::fastEffects(), nowMs);
+  revealPendingStart_ = !ltk::snapAnimations() && !surface_.isConfigured();
+  double nowF = lcore::steadyNowMsF();
+  double startR =
+      visible_ ? std::clamp(revealProgress_.value(), 0.02, 1.0) : 0.02;
+  double startA =
+      visible_ ? std::clamp(revealAlpha_.value(), 0.02, 1.0) : 0.02;
+  revealProgress_.animateFromTo(startR, 1.0, kPopupRevealSpring, nowF);
+  revealAlpha_.animateFromTo(startA, 1.0, kPopupAlphaSpring, nowF);
   if (surface_.isConfigured() && surface_.wlSurface()) {
     wl_.addDismissableSurface(surface_.wlSurface(),
                               [this]() { close(lcore::steadyNowMs()); });
@@ -505,13 +543,11 @@ void ContextMenu::openSurface(uint64_t nowMs) {
 void ContextMenu::closeSurface() {
   if (surface_.wlSurface())
     wl_.removeDismissableSurface(surface_.wlSurface());
-  bool wasCreated = surface_.isCreated();
-  if (wasCreated) {
+  if (surface_.isCreated())
     surface_.destroy();
-    malloc_trim(0);
-  }
   visible_ = false;
   closing_ = false;
+  revealPendingStart_ = false;
   revealProgress_.setImmediate(0.0);
   revealAlpha_.setImmediate(0.0);
   if (onVisibilityChanged)
@@ -521,12 +557,17 @@ void ContextMenu::closeSurface() {
 void ContextMenu::tick(uint64_t nowMs) {
   if (!visible_ && !show_ && !closing_)
     return;
-  bool rAnim = revealProgress_.update(nowMs);
-  bool aAnim = revealAlpha_.update(nowMs);
+  double nowF = lcore::steadyNowMsF();
+  bool rAnim = revealProgress_.update(nowF);
+  bool aAnim = revealAlpha_.update(nowF);
   if (closing_) {
+    bool occludedTimeout = surface_.isFramePending() &&
+                           surface_.frameSentMs() > 0 &&
+                           nowMs > surface_.frameSentMs() + 120;
     if (ltk::snapAnimations() ||
         (revealProgress_.value() <= 0.005 && revealAlpha_.value() <= 0.01) ||
-        (!revealProgress_.running() && !revealAlpha_.running())) {
+        (!revealProgress_.running() && !revealAlpha_.running()) ||
+        (occludedTimeout && !revealProgress_.running())) {
       closeSurface();
       return;
     }
@@ -535,9 +576,14 @@ void ContextMenu::tick(uint64_t nowMs) {
     host_.requestRedraw();
 }
 
-uint64_t ContextMenu::nextWakeupMs(uint64_t /*nowMs*/) const {
-  if ((visible_ || show_ || closing_) &&
-      (revealProgress_.running() || revealAlpha_.running()) &&
+uint64_t ContextMenu::nextWakeupMs(uint64_t nowMs) const {
+  if (!visible_ && !show_ && !closing_)
+    return UINT64_MAX;
+  if (closing_ && surface_.isFramePending() && surface_.frameSentMs() > 0) {
+    uint64_t deadline = surface_.frameSentMs() + 120;
+    return nowMs >= deadline ? 16 : (deadline - nowMs);
+  }
+  if ((revealProgress_.running() || revealAlpha_.running()) &&
       surface_.isConfigured() && !surface_.isFramePending()) {
     return 16;
   }

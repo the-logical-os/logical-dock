@@ -30,7 +30,10 @@ public:
              ProgressTracker &progress, ltk::wayland::OutputInfo *output);
   ~DockWindow();
 
-  wl_output *wlOutput() const { return output_ ? output_->output : nullptr; }
+  wl_output *wlOutput() const { return wlOutput_; }
+  const ltk::wayland::OutputInfo *liveOutput() const {
+    return wlOutput_ ? wl_.findOutputByWl(wlOutput_) : nullptr;
+  }
   const std::string &outputName() const { return outputName_; }
   FolderPopup &folderPopup() { return folderPopup_; }
   ContextMenu &contextMenu() { return contextMenu_; }
@@ -160,7 +163,7 @@ private:
   HyprlandClient &hypr_;
   ProgressTracker &progress_;
 
-  ltk::wayland::OutputInfo *output_ = nullptr;
+  wl_output *wlOutput_ = nullptr;
   std::string outputName_;
   ltk::wayland::LayerSurface dockSurface_;
   ltk::SurfaceHost dockHost_;

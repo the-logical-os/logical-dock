@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <malloc.h>
 
 namespace ldock::ui {
 
@@ -334,7 +333,6 @@ void PreviewPopup::buildUi(ltk::UiContext &ui) {
                       uint64_t tid = c.toplevelId;
                       ltk::InteractOpts interact;
                       interact.enabled = true;
-                      interact.cursor = ltk::Cursor::Pointer;
                       interact.onHover = [&hov](bool h) { hov = h; };
                       interact.onClick = [this, tid]() {
                         toplevels_.activate(tid);
@@ -438,7 +436,6 @@ void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
     animBgW_.setImmediate(bgW);
     animBgH_.setImmediate(bgH);
     surface_.setInputRect(0, 0, surfW, surfH);
-    surface_.commit();
   } else {
     bool surfaceChanged = false;
     if (surfW != lastSurfW_ || surfH != lastSurfH_) {
@@ -473,14 +470,12 @@ void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
 }
 
 void PreviewPopup::closeSurface() {
-  bool wasCreated = surface_.isCreated();
-  if (wasCreated)
+  if (surface_.isCreated())
     surface_.destroy();
+  for (const auto &c : lastCards_)
+    toplevels_.releaseCapture(c.toplevelId);
   captureCache_.clear();
   lastCards_.clear();
-  toplevels_.releaseAllCaptures();
-  if (wasCreated)
-    malloc_trim(0);
   visible_ = false;
   lastSurfW_ = 0;
   lastSurfH_ = 0;
@@ -529,8 +524,9 @@ void PreviewPopup::tick(uint64_t nowMs) {
   if (!visible_ && !show_)
     return;
 
-  bool animating = animBgW_.update(nowMs);
-  animating |= animBgH_.update(nowMs);
+  const double nowF = lcore::steadyNowMsF();
+  bool animating = animBgW_.update(nowF);
+  animating |= animBgH_.update(nowF);
 
   if (show_ && toplevels_.canCapture()) {
     for (const auto &tl : entry_.toplevels) {
