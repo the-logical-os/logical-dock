@@ -604,10 +604,11 @@ void DockWindow::updateTooltipState(
   std::string nextText;
   double nextCenterX = tooltipCenterX_;
 
+  const bool popupBlockingTooltip =
+      contextMenu_.isVisible() || folderPopup_.isVisible();
   bool allowTooltip = dockHovered_ && !dndHoveringDock_ && !isDraggingApp_ &&
                       !isResizingDock_ && dragSourceIndex_ == -1 &&
-                      !contextMenu_.isShowing() && !folderPopup_.isShowing() &&
-                      !externalFolderDragActive_;
+                      !popupBlockingTooltip && !externalFolderDragActive_;
 
   if (allowTooltip) {
     std::vector<LayoutSlot> localSlots;
@@ -658,6 +659,10 @@ void DockWindow::updateTooltipState(
     tooltipText_ = nextText;
     tooltipCenterX_ = nextCenterX;
     tooltipProgress_.animateTo(1.0, SpringSpec::defaultEffects(), nowMs);
+  } else if (popupBlockingTooltip) {
+    tooltipSlotKey_.clear();
+    tooltipText_.clear();
+    tooltipProgress_.setImmediate(0.0);
   } else {
     tooltipSlotKey_.clear();
     tooltipProgress_.animateTo(0.0, SpringSpec::defaultEffects(), nowMs);
@@ -1299,7 +1304,8 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
             [&]() {
               // Tooltip floating 8px above dock pill
               double tipProg = std::clamp(tooltipProgress_.value(), 0.0, 1.0);
-              if (tipProg > 0.005 && !tooltipText_.empty()) {
+              if (tipProg > 0.005 && !tooltipText_.empty() &&
+                  !contextMenu_.isVisible() && !folderPopup_.isVisible()) {
                 double maxShift = std::max(0.0, ui.viewportWidth() * 0.5 - 64.0);
                 double shiftX =
                     std::clamp(tooltipCenterX_ - ui.viewportWidth() * 0.5,
@@ -2344,7 +2350,7 @@ void DockWindow::handlePointerMotion(double x, double y,
 
   if (hovSlot && hovSlot->kind == LayoutSlot::Kind::AppEntry &&
       !hovSlot->entry.toplevels.empty() && !dndHoveringDock_ &&
-      !contextMenu_.isShowing() && !folderPopup_.isShowing() &&
+      !contextMenu_.isVisible() && !folderPopup_.isVisible() &&
       !externalFolderDragActive_) {
     if (changed || (!previewPopup_.isShowing() &&
                     !previewPopup_.isPendingFor(hovSlot->entry.appId))) {

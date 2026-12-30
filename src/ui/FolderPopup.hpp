@@ -39,19 +39,18 @@ public:
                      uint64_t nowMs);
   void close(uint64_t nowMs);
   void hideImmediate();
-  void setTheme(const ltk::Theme &theme) {
-    transitionSnapshot_ = {};
-    host_.setTheme(theme);
-  }
+  void setTheme(const ltk::Theme &theme) { host_.setTheme(theme); }
 
-  bool isVisible() const { return visible_ || closing_; }
+  bool isVisible() const { return visible_ || host_.isPopupClosing(); }
   bool isShowing() const { return show_; }
   const std::string &activeAppId() const {
     return show_ ? targetAppId_ : emptyStr_;
   }
   void requestRedraw() {
-    if (surface_.isCreated())
+    if (surface_.isCreated()) {
+      host_.invalidatePopupSnapshot();
       host_.requestRedraw();
+    }
   }
 
   void tick(uint64_t nowMs);
@@ -96,6 +95,7 @@ private:
   double targetTotalHeight() const;
 
   void buildUi(ltk::UiContext &ui);
+  ltk::Vec2 computePivot(double vpW, double vpH, double bodyH) const;
   void openSurface(uint64_t nowMs);
   void closeSurface();
   void resetDragState();
@@ -129,18 +129,8 @@ private:
 
   bool show_ = false;
   bool visible_ = false;
-  bool closing_ = false;
   bool closedByDrag_ = false;
-  bool revealPendingStart_ = false;
-  SpringValue revealProgress_{0.0};
-  SpringValue revealAlpha_{0.0};
   SpringValue animBodyHeight_{140.0};
-
-  ltk::Image transitionSnapshot_;
-  int snapshotW_ = 0;
-  int snapshotH_ = 0;
-  double snapshotScale_ = 0.0;
-  double snapshotBodyH_ = 0.0;
 
   std::string lastClearedAppId_;
   uint64_t lastClearedTimeMs_ = 0;

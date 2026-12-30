@@ -34,12 +34,9 @@ public:
             const TaskbarAppEntry &entry, uint64_t nowMs);
   void close(uint64_t nowMs);
   void hideImmediate();
-  void setTheme(const ltk::Theme &theme) {
-    transitionSnapshot_ = {};
-    host_.setTheme(theme);
-  }
+  void setTheme(const ltk::Theme &theme) { host_.setTheme(theme); }
 
-  bool isVisible() const { return visible_ || closing_; }
+  bool isVisible() const { return visible_ || host_.isPopupClosing(); }
   bool isShowing() const { return show_; }
 
   void tick(uint64_t nowMs);
@@ -64,8 +61,8 @@ private:
   };
 
   void rebuildItems();
-  void buildCard(ltk::UiContext &ui, bool interactive);
   void buildUi(ltk::UiContext &ui);
+  ltk::Vec2 computePivot(double vpW, double vpH) const;
   void openSurface(uint64_t nowMs);
   void closeSurface();
   void launchFolderPicker();
@@ -94,15 +91,6 @@ private:
 
   bool show_ = false;
   bool visible_ = false;
-  bool closing_ = false;
-  bool revealPendingStart_ = false;
-  SpringValue revealProgress_{0.0};
-  SpringValue revealAlpha_{0.0};
-
-  ltk::Image transitionSnapshot_;
-  int snapshotW_ = 0;
-  int snapshotH_ = 0;
-  double snapshotScale_ = 0.0;
 
   lcore::ProcessRunner pickerRunner_;
   int pickerWatch_ = 0;

@@ -218,8 +218,10 @@ void PreviewPopup::onCaptureReady(uint64_t toplevelId) {
       double bgW = 0.0, bgH = 0.0;
       computeLayout(lastCards_, bgW, bgH);
       const double elev = DockMetrics::kElevationMargin;
-      int surfW = static_cast<int>(std::ceil(bgW + elev * 2.0));
-      int surfH = static_cast<int>(std::ceil(bgH + elev * 2.0));
+      const double extraX = ltk::SurfaceHost::popupOvershootMargin(bgW);
+      const double extraY = ltk::SurfaceHost::popupOvershootMargin(bgH);
+      int surfW = static_cast<int>(std::ceil(bgW + (elev + extraX) * 2.0));
+      int surfH = static_cast<int>(std::ceil(bgH + elev * 2.0 + extraY));
       auto *outInfo = wl_.findOutputByWl(output_);
       int scrW = outInfo ? outInfo->width : 1920;
       int leftMargin = static_cast<int>(std::round(anchorCenterX_ - surfW * 0.5));
@@ -233,6 +235,7 @@ void PreviewPopup::onCaptureReady(uint64_t toplevelId) {
                             std::abs(bgH - lastLayoutBgH_) > 0.5);
       if (layoutChanged)
         openSurface(lcore::steadyNowMs(), false);
+      host_.invalidatePopupSnapshot();
       host_.requestRedraw();
       break;
     }
@@ -408,8 +411,10 @@ void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
   computeLayout(lastCards_, bgW, bgH);
 
   const double elev = DockMetrics::kElevationMargin;
-  int surfW = static_cast<int>(std::ceil(bgW + elev * 2.0));
-  int surfH = static_cast<int>(std::ceil(bgH + elev * 2.0));
+  const double extraX = ltk::SurfaceHost::popupOvershootMargin(bgW);
+  const double extraY = ltk::SurfaceHost::popupOvershootMargin(bgH);
+  int surfW = static_cast<int>(std::ceil(bgW + (elev + extraX) * 2.0));
+  int surfH = static_cast<int>(std::ceil(bgH + elev * 2.0 + extraY));
 
   auto *outInfo = wl_.findOutputByWl(output_);
   int scrW = outInfo ? outInfo->width : 1920;
@@ -461,9 +466,10 @@ void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
   lastLayoutBgH_ = bgH;
 
   if (triggerPivot || host_.isPopupClosing()) {
+    const double padX = elev + extraX;
     double pivotX =
-        std::clamp(anchorCenterX_ - lastLeftMargin_, elev + 12.0,
-                   std::max(elev + 12.0, surfW - elev - 12.0));
+        std::clamp(anchorCenterX_ - lastLeftMargin_, padX + 12.0,
+                   std::max(padX + 12.0, surfW - padX - 12.0));
     host_.openFromPivot({pivotX, surfH - elev});
   }
   visible_ = true;
