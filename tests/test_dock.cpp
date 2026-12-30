@@ -163,20 +163,25 @@ void testThemeAndSnapshots() {
     CHECK(painter.savePng(outPath));
     CHECK(painter.samplePixel(200, 180).a > 0.5);
 
-    // Partial and zero pivot clip reveals must render cleanly without crashing.
+    // Partial and zero pivot scale+fade transitions must render cleanly.
+    ltk::Painter partialPainter = ltk::Painter::createOffscreen(400, 320, 1.0);
     ui.beginFrame(400, 320, 16.0, theme);
     ldock::ui::FolderPopup::buildDeclarativePopup(
         ui, "Downloads", files, icons, true, true, false, true, 210.0, 0.5,
         false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, 0.5, {200.0, 310.0});
-    ui.endFrame(painter);
+    ui.endFrame(partialPainter);
+    double pa = partialPainter.samplePixel(200, 180).a;
+    CHECK(pa > 0.15 && pa < 0.85);
 
+    ltk::Painter zeroPainter = ltk::Painter::createOffscreen(400, 320, 1.0);
     ui.beginFrame(400, 320, 32.0, theme);
     ldock::ui::FolderPopup::buildDeclarativePopup(
         ui, "Downloads", files, icons, true, true, false, true, 210.0, 0.0,
         false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
         {}, {}, {}, {}, {}, 0.0, {200.0, 310.0});
-    ui.endFrame(painter);
+    ui.endFrame(zeroPainter);
+    CHECK(zeroPainter.samplePixel(200, 180).a < 0.01);
   }
 }
 

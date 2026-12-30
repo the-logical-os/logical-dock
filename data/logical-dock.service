@@ -7,6 +7,7 @@ After=logical-shell-session.target
 ExecStart=/usr/bin/logical-dock
 Restart=on-failure
 RestartSec=1
+KillMode=process
 
 [Install]
 WantedBy=logical-shell-session.target

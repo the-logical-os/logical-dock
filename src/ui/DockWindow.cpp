@@ -2564,8 +2564,7 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
       openContextMenuForSlot(*hit, bgRect.y, now);
     } else if (button == ltk::kMouseLeft) {
       folderPopup_.close(now);
-      DesktopEntries::execDetached(
-          {"qs", "-c", "ii", "ipc", "call", "search", "toggle"});
+      DesktopEntries::execDetached({"logical-launcher"});
     }
     dockHost_.requestRedraw();
     return;
@@ -2595,8 +2594,7 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
       bool running = !hit->entry.toplevels.empty();
       triggerButtonAnim(st, running, now);
       if (isApps) {
-        DesktopEntries::execDetached(
-            {"qs", "-c", "ii", "ipc", "call", "search", "appsToggle"});
+        DesktopEntries::execDetached({"logical-launcher", "--apps"});
       } else if (TaskbarApps::isFolder(hit->entry.appId)) {
         DesktopEntries::execDetached(
             {"xdg-open", TaskbarApps::folderPathForId(hit->entry.appId)});
@@ -2633,8 +2631,7 @@ void DockWindow::triggerAppClick(const LayoutSlot &slot, double bgY,
 
   folderPopup_.close(nowMs);
   if (DesktopEntries::toLower(entry.appId) == "apps") {
-    DesktopEntries::execDetached(
-        {"qs", "-c", "ii", "ipc", "call", "search", "appsToggle"});
+    DesktopEntries::execDetached({"logical-launcher", "--apps"});
     return;
   }
   if (entry.toplevels.empty()) {

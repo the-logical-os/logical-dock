@@ -544,6 +544,32 @@ expandDesktopExecArgs(const std::string &execLine,
   return out;
 }
 
+static void spawnIsolatedDetached(const std::vector<std::string> &args,
+                                  const std::string &workingDir = "") {
+  if (args.empty() || args[0].empty())
+    return;
+  if (args[0] != "systemd-run") {
+    std::string systemdRun = lcore::ProcessRunner::resolveExecutable(
+        "systemd-run", lcore::ProcessRunner::enrichedPathEnv());
+    if (!systemdRun.empty()) {
+      std::vector<std::string> wrapped;
+      wrapped.reserve(args.size() + 7);
+      wrapped.push_back(std::move(systemdRun));
+      wrapped.push_back("--user");
+      wrapped.push_back("--scope");
+      wrapped.push_back("--collect");
+      wrapped.push_back("--slice=app.slice");
+      if (!workingDir.empty())
+        wrapped.push_back("--working-directory=" + workingDir);
+      wrapped.push_back("--");
+      wrapped.insert(wrapped.end(), args.begin(), args.end());
+      if (lcore::ProcessRunner::spawnDetached(wrapped))
+        return;
+    }
+  }
+  lcore::ProcessRunner::spawnDetached(args, workingDir);
+}
+
 void DesktopEntries::executeCommand(const std::string &execLine,
                                     const std::string &workingDir,
                                     const std::string &iconName,
@@ -553,13 +579,13 @@ void DesktopEntries::executeCommand(const std::string &execLine,
       expandDesktopExecArgs(execLine, iconName, displayName, desktopPath);
   if (args.empty())
     return;
-  lcore::ProcessRunner::spawnDetached(args, workingDir);
+  spawnIsolatedDetached(args, workingDir);
 }
 
 void DesktopEntries::execDetached(const std::vector<std::string> &args) {
   if (args.empty())
     return;
-  lcore::ProcessRunner::spawnDetached(args);
+  spawnIsolatedDetached(args);
 }
 
 void DesktopEntries::execShell(const std::string &cmd) {

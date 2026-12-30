@@ -39,7 +39,10 @@ public:
                      uint64_t nowMs);
   void close(uint64_t nowMs);
   void hideImmediate();
-  void setTheme(const ltk::Theme &theme) { host_.setTheme(theme); }
+  void setTheme(const ltk::Theme &theme) {
+    transitionSnapshot_ = {};
+    host_.setTheme(theme);
+  }
 
   bool isVisible() const { return visible_ || closing_; }
   bool isShowing() const { return show_; }
@@ -132,6 +135,12 @@ private:
   SpringValue revealProgress_{0.0};
   SpringValue revealAlpha_{0.0};
   SpringValue animBodyHeight_{140.0};
+
+  ltk::Image transitionSnapshot_;
+  int snapshotW_ = 0;
+  int snapshotH_ = 0;
+  double snapshotScale_ = 0.0;
+  double snapshotBodyH_ = 0.0;
 
   std::string lastClearedAppId_;
   uint64_t lastClearedTimeMs_ = 0;

@@ -23,8 +23,9 @@ namespace ldock::ui {
 
 namespace {
 
-constexpr ltk::SpringSpec kPopupRevealSpring{165.0, 0.92, 0.002, 0.008};
-constexpr ltk::SpringSpec kPopupAlphaSpring{420.0, 1.0, 0.002, 0.008};
+constexpr double kPopupScaleMin = 0.86;
+constexpr ltk::SpringSpec kPopupScaleSpring{350.0, 0.94, 0.005, 0.02};
+constexpr ltk::SpringSpec kPopupAlphaSpring{420.0, 1.0, 0.005, 0.02};
 
 struct ShowItemsCtx {
   std::string uri;
@@ -116,7 +117,7 @@ FolderPopup::FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg,
     if (revealPendingStart_ && show_ && !closing_) {
       revealPendingStart_ = false;
       double nowF = lcore::steadyNowMsF();
-      revealProgress_.animateFromTo(0.02, 1.0, kPopupRevealSpring, nowF);
+      revealProgress_.animateFromTo(0.0, 1.0, kPopupScaleSpring, nowF);
       revealAlpha_.animateFromTo(0.02, 1.0, kPopupAlphaSpring, nowF);
     }
     host_.requestRedraw();
@@ -127,6 +128,7 @@ FolderPopup::FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg,
     closing_ = false;
     revealPendingStart_ = false;
     hasActionTarget_ = false;
+    transitionSnapshot_ = {};
     revealProgress_.setImmediate(0.0);
     revealAlpha_.setImmediate(0.0);
     resetDragState();
@@ -248,6 +250,7 @@ void FolderPopup::openForFolder(zwlr_layer_surface_v1 *parentDockLayer,
   closedByDrag_ = false;
   resetDragState();
   statusToast_.clear();
+  transitionSnapshot_ = {};
   host_.setTheme(cfg_.theme());
 
   loadDirectory();
@@ -267,6 +270,7 @@ void FolderPopup::close(uint64_t /*nowMs*/) {
   show_ = false;
   revealPendingStart_ = false;
   hasActionTarget_ = false;
+  transitionSnapshot_ = {};
   if (surface_.wlSurface())
     wl_.removeDismissableSurface(surface_.wlSurface());
   surface_.clearInputRegion();
@@ -276,7 +280,7 @@ void FolderPopup::close(uint64_t /*nowMs*/) {
   }
   closing_ = true;
   double nowF = lcore::steadyNowMsF();
-  revealProgress_.animateTo(0.0, kPopupRevealSpring, nowF);
+  revealProgress_.animateTo(0.0, kPopupScaleSpring, nowF);
   revealAlpha_.animateTo(0.0, kPopupAlphaSpring, nowF);
   if (onVisibilityChanged)
     onVisibilityChanged();
@@ -574,10 +578,10 @@ void FolderPopup::openSurface(uint64_t nowMs) {
   revealPendingStart_ = !ltk::snapAnimations() && !surface_.isConfigured();
   double nowF = lcore::steadyNowMsF();
   double startR =
-      visible_ ? std::clamp(revealProgress_.value(), 0.02, 1.0) : 0.02;
+      visible_ ? std::clamp(revealProgress_.value(), 0.0, 1.0) : 0.0;
   double startA =
       visible_ ? std::clamp(revealAlpha_.value(), 0.02, 1.0) : 0.02;
-  revealProgress_.animateFromTo(startR, 1.0, kPopupRevealSpring, nowF);
+  revealProgress_.animateFromTo(startR, 1.0, kPopupScaleSpring, nowF);
   revealAlpha_.animateFromTo(startA, 1.0, kPopupAlphaSpring, nowF);
   if (surface_.isConfigured() && surface_.wlSurface()) {
     wl_.addDismissableSurface(surface_.wlSurface(), [this]() {
@@ -605,6 +609,7 @@ void FolderPopup::closeSurface() {
   visible_ = false;
   closing_ = false;
   revealPendingStart_ = false;
+  transitionSnapshot_ = {};
   revealProgress_.setImmediate(0.0);
   revealAlpha_.setImmediate(0.0);
   resetDragState();
@@ -631,8 +636,11 @@ void FolderPopup::tick(uint64_t nowMs) {
     return;
 
   bool hAnim = animBodyHeight_.update(nowF);
+  bool wasAnim = revealProgress_.running() || revealAlpha_.running();
   bool rAnim = revealProgress_.update(nowF);
   bool aAnim = revealAlpha_.update(nowF);
+  bool settled =
+      wasAnim && !revealProgress_.running() && !revealAlpha_.running();
 
   if (closing_) {
     bool occludedTimeout = surface_.isFramePending() &&
@@ -659,7 +667,7 @@ void FolderPopup::tick(uint64_t nowMs) {
     }
   }
 
-  if ((hAnim || rAnim || aAnim) && surface_.isCreated())
+  if ((hAnim || rAnim || aAnim || settled) && surface_.isCreated())
     host_.requestRedraw();
 }
 
@@ -769,8 +777,42 @@ void FolderPopup::buildDeclarativePopup(
   const double paintAlpha =
       (revealAlpha >= 0.0) ? std::clamp(revealAlpha, 0.0, 1.0)
                            : std::clamp(clampedReveal, 0.0, 1.0);
-  if (clampedReveal <= 0.002 || paintAlpha <= 0.002)
+  if (paintAlpha <= 0.002)
     return;
+
+  if (clampedReveal < 0.999 || paintAlpha < 0.999) {
+    int vpW = static_cast<int>(std::round(ui.viewportWidth()));
+    int vpH = static_cast<int>(std::round(ui.viewportHeight()));
+    if (vpW <= 0 || vpH <= 0)
+      return;
+    ltk::Painter off = ltk::Painter::createOffscreen(vpW, vpH, 1.0);
+    ltk::UiContext snapUi;
+    snapUi.beginFrame(static_cast<double>(vpW), static_cast<double>(vpH),
+                      ui.nowMs(), ui.theme());
+    buildDeclarativePopup(snapUi, folderTitle, items, icons, gridMode,
+                          sortByDate, showHidden, canGoBack, bodyHeight, 1.0,
+                          dndHover, toast, hasActionOverlay, actionTarget, {},
+                          {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 1.0,
+                          revealPivot);
+    snapUi.endFrame(off);
+    ltk::Image snap = off.snapshotImage();
+    double px = (revealPivot.x >= 0.0) ? revealPivot.x : (vpW * 0.5);
+    double py = (revealPivot.x >= 0.0)
+                    ? revealPivot.y
+                    : (vpH - DockMetrics::kElevationMargin);
+    double scale = kPopupScaleMin + (1.0 - kPopupScaleMin) * clampedReveal;
+    ui.canvas(
+        ltk::SizeSpec::Fill(), ltk::SizeSpec::Fill(),
+        [snap, px, py, scale, paintAlpha](ltk::Painter &p, ltk::Rect r) {
+          if (!snap.valid())
+            return;
+          ltk::Rect dst{px + (0.0 - px) * scale, py + (0.0 - py) * scale,
+                        r.w * scale, r.h * scale};
+          p.drawImage(snap, dst, ltk::ImageFit::Fill, {}, paintAlpha);
+        },
+        "folder_transition_static");
+    return;
+  }
 
   const auto &theme = ui.theme();
   const double elev = DockMetrics::kElevationMargin;
@@ -791,14 +833,6 @@ void FolderPopup::buildDeclarativePopup(
                 .border = {dndHover ? 1.5 : 1.0,
                            dndHover ? theme.primary : theme.layer0Border},
                 .shadow = {8.0, 2.0, theme.shadowSoft},
-                .opacity = paintAlpha,
-                .transform = {.scaleX = 1.0,
-                              .scaleY = 1.0,
-                              .originX = 0.5,
-                              .originY = 1.0,
-                              .hasAbsolutePivot = (revealPivot.x >= 0.0),
-                              .pivot = revealPivot,
-                              .clipReveal = clampedReveal},
                 .clip = true},
                [&]() {
                  // Header toolbar
@@ -1344,13 +1378,17 @@ void FolderPopup::buildDeclarativePopup(
 void FolderPopup::buildUi(ltk::UiContext &ui) {
   if (!visible_ && !show_ && !closing_)
     return;
-  itemNodeIds_.clear();
+  double rev = std::clamp(revealProgress_.value(), 0.0, 1.0);
+  double alpha = std::clamp(revealAlpha_.value(), 0.0, 1.0);
+  if (alpha <= 0.002)
+    return;
+
   std::string title = currentPath_ == "/"
                           ? "/"
                           : TaskbarApps::folderNameForPath(currentPath_);
   const double elev = DockMetrics::kElevationMargin;
-  const double cardH =
-      kHeaderHeight + 1.0 + animBodyHeight_.value() + kPopupPadding * 2.0;
+  const double bodyH = animBodyHeight_.value();
+  const double cardH = kHeaderHeight + 1.0 + bodyH + kPopupPadding * 2.0;
   const double cardX = (ui.viewportWidth() - kPopupWidth) * 0.5;
   const double cardY = ui.viewportHeight() - elev - cardH;
   double px = cardX + kPopupWidth * 0.5;
@@ -1360,11 +1398,62 @@ void FolderPopup::buildUi(ltk::UiContext &ui) {
                     cardX, cardX + kPopupWidth);
     py = (surface_.popupY() >= anchorLocalY_) ? cardY : (cardY + cardH);
   }
+
+  const bool inTransition = closing_ || revealProgress_.running() ||
+                            revealAlpha_.running() || rev < 0.999 ||
+                            alpha < 0.999;
+  if (inTransition) {
+    int vpW = static_cast<int>(std::round(ui.viewportWidth()));
+    int vpH = static_cast<int>(std::round(ui.viewportHeight()));
+    if (vpW <= 0 || vpH <= 0)
+      return;
+    double surfScale = std::max(0.25, surface_.scaleFactor());
+    if (!transitionSnapshot_.valid() || snapshotW_ != vpW ||
+        snapshotH_ != vpH || std::abs(snapshotScale_ - surfScale) > 1e-4 ||
+        std::abs(snapshotBodyH_ - bodyH) > 0.5) {
+      ltk::Painter off = ltk::Painter::createOffscreen(vpW, vpH, surfScale);
+      ltk::UiContext snapUi;
+      if (scrollWidgetId_ != 0) {
+        ltk::Vec2 savedScroll = ui.scrollOffsetByWidgetId(scrollWidgetId_);
+        snapUi.setScrollOffsetByWidgetId(scrollWidgetId_, savedScroll.x,
+                                         savedScroll.y, false);
+      }
+      snapUi.beginFrame(static_cast<double>(vpW), static_cast<double>(vpH),
+                        ui.nowMs(), ui.theme());
+      buildDeclarativePopup(
+          snapUi, title, items_, icons_, gridMode(), sortByDate(), showHidden(),
+          !navStack_.empty(), bodyH, 1.0, dndHoverOverPopup_, statusToast_,
+          hasActionTarget_, actionTarget_, {}, {}, {}, {}, {}, {}, {}, {}, {},
+          {}, {}, {}, 1.0, ltk::Vec2{px, py});
+      snapUi.endFrame(off);
+      transitionSnapshot_ = off.snapshotImage();
+      snapshotW_ = vpW;
+      snapshotH_ = vpH;
+      snapshotScale_ = surfScale;
+      snapshotBodyH_ = bodyH;
+    }
+
+    double scale = kPopupScaleMin + (1.0 - kPopupScaleMin) * rev;
+    ltk::Image snap = transitionSnapshot_;
+    ui.canvas(
+        ltk::SizeSpec::Fill(), ltk::SizeSpec::Fill(),
+        [snap, px, py, scale, alpha](ltk::Painter &p, ltk::Rect r) {
+          if (!snap.valid())
+            return;
+          ltk::Rect dst{px + (0.0 - px) * scale, py + (0.0 - py) * scale,
+                        r.w * scale, r.h * scale};
+          p.drawImage(snap, dst, ltk::ImageFit::Fill, {}, alpha);
+        },
+        "folder_transition");
+    return;
+  }
+
+  transitionSnapshot_ = {};
+  itemNodeIds_.clear();
   buildDeclarativePopup(
       ui, title, items_, icons_, gridMode(), sortByDate(), showHidden(),
-      !navStack_.empty(), animBodyHeight_.value(),
-      std::clamp(revealProgress_.value(), 0.0, 1.0), dndHoverOverPopup_,
-      statusToast_, hasActionTarget_, actionTarget_,
+      !navStack_.empty(), bodyH, 1.0, dndHoverOverPopup_, statusToast_,
+      hasActionTarget_, actionTarget_,
       [this]() { navigateBack(); },
       [this]() {
         uint64_t now = lcore::steadyNowMs();
@@ -1452,7 +1541,7 @@ void FolderPopup::buildUi(ltk::UiContext &ui) {
           resetScrollPending_ = false;
         }
       },
-      std::clamp(revealAlpha_.value(), 0.0, 1.0), ltk::Vec2{px, py});
+      1.0, ltk::Vec2{px, py});
 }
 
 void FolderPopup::handleDndDrop(const std::vector<std::string> &uris) {

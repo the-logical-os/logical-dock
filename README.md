@@ -13,7 +13,7 @@ Standalone C++20 port of the Quickshell `logical-dock` module (`~/.config/quicks
   - Startup staircase entrance animation, press/pop/jelly animations, unlaunched hover tooltips.
   - Vertical dock height resize by dragging the separator (`42..96` px).
 - **Search Widget**:
-  - `off`, `icon`, `pill`, and `input` modes calling `qs -c ii ipc call search toggle` / `appsToggle`.
+  - `off`, `icon`, `pill`, and `input` modes calling `logical-launcher` / `logical-launcher --apps`.
 - **2D Drag & Drop**:
   - In-dock icon reordering with hysteresis deadband, smooth neighbor shift, and unclipped floating overlay icon.
   - Dragging a pinned icon outside the dock removes it with a poof animation.
