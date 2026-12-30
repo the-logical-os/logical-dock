@@ -7,6 +7,7 @@
 #include "services/IconTheme.hpp"
 #include "services/TaskbarApps.hpp"
 
+#include <logical-core/ProcessRunner.hpp>
 #include <logical-toolkit/SurfaceHost.hpp>
 
 #include <functional>
@@ -35,7 +36,7 @@ public:
   void hideImmediate();
   void setTheme(const ltk::Theme &theme) { host_.setTheme(theme); }
 
-  bool isVisible() const { return visible_ || host_.isPopupClosing(); }
+  bool isVisible() const { return visible_ || closing_; }
   bool isShowing() const { return show_; }
 
   void tick(uint64_t nowMs);
@@ -64,8 +65,6 @@ private:
   void openSurface(uint64_t nowMs);
   void closeSurface();
   void launchFolderPicker();
-  void pollFolderPicker(uint64_t nowMs);
-  void closePickerPipe();
 
   ltk::wayland::AppLoop &wl_;
   ltk::wayland::ForeignToplevelManager &toplevels_;
@@ -91,11 +90,13 @@ private:
 
   bool show_ = false;
   bool visible_ = false;
+  bool closing_ = false;
+  SpringValue revealProgress_{0.0};
+  SpringValue revealAlpha_{0.0};
 
-  int pickerPipeFd_ = -1;
+  lcore::ProcessRunner pickerRunner_;
   int pickerWatch_ = 0;
-  pid_t pickerPid_ = -1;
-  std::string pickerBuf_;
+  bool pickerRunning_ = false;
 };
 
 } // namespace ldock::ui

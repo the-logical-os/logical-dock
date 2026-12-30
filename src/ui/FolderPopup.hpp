@@ -41,7 +41,7 @@ public:
   void hideImmediate();
   void setTheme(const ltk::Theme &theme) { host_.setTheme(theme); }
 
-  bool isVisible() const { return visible_ || host_.isPopupClosing(); }
+  bool isVisible() const { return visible_ || closing_; }
   bool isShowing() const { return show_; }
   const std::string &activeAppId() const {
     return show_ ? targetAppId_ : emptyStr_;
@@ -59,7 +59,7 @@ public:
       ltk::UiContext &ui, const std::string &folderTitle,
       const std::vector<FileItem> &items, IconTheme &icons, bool gridMode,
       bool sortByDate, bool showHidden, bool canGoBack, double bodyHeight,
-      double effProgress, bool dndHover, const std::string &toast,
+      double revealProgress, bool dndHover, const std::string &toast,
       bool hasActionOverlay, const FileItem &actionTarget,
       std::function<void()> onBack, std::function<void()> onToggleGrid,
       std::function<void()> onToggleSort, std::function<void()> onToggleHidden,
@@ -94,6 +94,7 @@ private:
   void buildUi(ltk::UiContext &ui);
   void openSurface(uint64_t nowMs);
   void closeSurface();
+  void resetDragState();
   void handleDndDrop(const std::vector<std::string> &uris);
   void startDragForItem(const FileItem &item);
   void handleOverlayAction(int actionIdx);
@@ -124,7 +125,9 @@ private:
 
   bool show_ = false;
   bool visible_ = false;
+  bool closing_ = false;
   bool closedByDrag_ = false;
+  SpringValue revealProgress_{0.0};
   SpringValue animBodyHeight_{140.0};
 
   std::string lastClearedAppId_;
@@ -135,6 +138,8 @@ private:
   std::string statusToast_;
   uint64_t toastExpireMs_ = 0;
 
+  bool dragArmed_ = false;
+  bool leftButtonDown_ = false;
   bool dragStarted_ = false;
   double dragAccumX_ = 0.0;
   double dragAccumY_ = 0.0;

@@ -104,6 +104,22 @@ void PreviewPopup::scheduleShow(wl_output *output, double anchorCenterX,
     return;
   }
   bool sameApp = (entry_.appId == entry.appId);
+  bool sameToplevels = (entry_.toplevels.size() == entry.toplevels.size());
+  if (sameToplevels) {
+    for (size_t i = 0; i < entry.toplevels.size(); ++i) {
+      uint64_t a = entry_.toplevels[i] ? entry_.toplevels[i]->id : 0;
+      uint64_t b = entry.toplevels[i] ? entry.toplevels[i]->id : 0;
+      if (a != b) {
+        sameToplevels = false;
+        break;
+      }
+    }
+  }
+  bool geoChanged = (output_ != output) ||
+                    (std::abs(anchorCenterX_ - anchorCenterX) > 0.5) ||
+                    (std::abs(dockSurfaceHeight_ - dockActiveSurfaceHeight) >
+                     0.5) ||
+                    !sameToplevels;
   output_ = output;
   anchorCenterX_ = anchorCenterX;
   dockSurfaceHeight_ = dockActiveSurfaceHeight;
@@ -117,6 +133,8 @@ void PreviewPopup::scheduleShow(wl_output *output, double anchorCenterX,
   if ((show_ || host_.isPopupClosing()) && sameApp) {
     show_ = true;
     timerPending_ = false;
+    if (!host_.isPopupClosing() && !geoChanged && surface_.isCreated())
+      return;
     openSurface(nowMs, host_.isPopupClosing());
     host_.requestRedraw();
     return;
@@ -134,6 +152,13 @@ void PreviewPopup::scheduleShow(wl_output *output, double anchorCenterX,
 
 void PreviewPopup::scheduleHide(uint64_t nowMs) {
   if (pointerInside_)
+    return;
+  if (!show_ && !visible_) {
+    shouldShow_ = false;
+    timerPending_ = false;
+    return;
+  }
+  if (!shouldShow_ && timerPending_)
     return;
   shouldShow_ = false;
   timerDueMs_ = nowMs + 250;
@@ -185,9 +210,31 @@ void PreviewPopup::onCaptureReady(uint64_t toplevelId) {
     return;
   for (const auto &tl : entry_.toplevels) {
     if (tl && tl->id == toplevelId) {
-      openSurface(lcore::steadyNowMs(), false);
-      if (surface_.isCreated())
-        host_.requestRedraw();
+      if (!surface_.isCreated()) {
+        openSurface(lcore::steadyNowMs(), false);
+        if (surface_.isCreated())
+          host_.requestRedraw();
+        break;
+      }
+      double bgW = 0.0, bgH = 0.0;
+      computeLayout(lastCards_, bgW, bgH);
+      const double elev = DockMetrics::kElevationMargin;
+      int surfW = static_cast<int>(std::ceil(bgW + elev * 2.0));
+      int surfH = static_cast<int>(std::ceil(bgH + elev * 2.0));
+      auto *outInfo = wl_.findOutputByWl(output_);
+      int scrW = outInfo ? outInfo->width : 1920;
+      int leftMargin = static_cast<int>(std::round(anchorCenterX_ - surfW * 0.5));
+      leftMargin = std::clamp(leftMargin, 4, std::max(4, scrW - surfW - 4));
+      int bottomMargin =
+          static_cast<int>(std::round(dockSurfaceHeight_ + 8.0 - elev));
+      bool layoutChanged = (surfW != lastSurfW_ || surfH != lastSurfH_ ||
+                            leftMargin != lastLeftMargin_ ||
+                            bottomMargin != lastBottomMargin_ ||
+                            std::abs(bgW - lastLayoutBgW_) > 0.5 ||
+                            std::abs(bgH - lastLayoutBgH_) > 0.5);
+      if (layoutChanged)
+        openSurface(lcore::steadyNowMs(), false);
+      host_.requestRedraw();
       break;
     }
   }
@@ -370,7 +417,6 @@ void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
   int scrW = outInfo ? outInfo->width : 1920;
   int leftMargin = static_cast<int>(std::round(anchorCenterX_ - surfW * 0.5));
   leftMargin = std::clamp(leftMargin, 4, std::max(4, scrW - surfW - 4));
-  lastLeftMargin_ = leftMargin;
   int bottomMargin =
       static_cast<int>(std::round(dockSurfaceHeight_ + 8.0 - elev));
 
@@ -391,15 +437,31 @@ void PreviewPopup::openSurface(uint64_t nowMs, bool triggerPivot) {
     surface_.create(lcfg);
     animBgW_.setImmediate(bgW);
     animBgH_.setImmediate(bgH);
+    surface_.setInputRect(0, 0, surfW, surfH);
+    surface_.commit();
   } else {
-    if (surface_.width() != surfW || surface_.height() != surfH)
+    bool surfaceChanged = false;
+    if (surfW != lastSurfW_ || surfH != lastSurfH_) {
       surface_.setSize(surfW, surfH);
-    surface_.setMargins(0, 0, bottomMargin, leftMargin);
+      surfaceChanged = true;
+    }
+    if (leftMargin != lastLeftMargin_ || bottomMargin != lastBottomMargin_) {
+      surface_.setMargins(0, 0, bottomMargin, leftMargin);
+      surfaceChanged = true;
+    }
     animBgW_.animateTo(bgW, SpringSpec::PixelFast(), nowMs);
     animBgH_.animateTo(bgH, SpringSpec::PixelFast(), nowMs);
+    if (surface_.setInputRect(0, 0, surfW, surfH))
+      surfaceChanged = true;
+    if (surfaceChanged)
+      surface_.commit();
   }
-  surface_.setInputRect(0, 0, surfW, surfH);
-  surface_.commit();
+  lastSurfW_ = surfW;
+  lastSurfH_ = surfH;
+  lastLeftMargin_ = leftMargin;
+  lastBottomMargin_ = bottomMargin;
+  lastLayoutBgW_ = bgW;
+  lastLayoutBgH_ = bgH;
 
   if (triggerPivot || host_.isPopupClosing()) {
     double pivotX =
@@ -420,6 +482,12 @@ void PreviewPopup::closeSurface() {
   if (wasCreated)
     malloc_trim(0);
   visible_ = false;
+  lastSurfW_ = 0;
+  lastSurfH_ = 0;
+  lastLeftMargin_ = INT_MIN;
+  lastBottomMargin_ = INT_MIN;
+  lastLayoutBgW_ = 0.0;
+  lastLayoutBgH_ = 0.0;
   if (onVisibilityChanged)
     onVisibilityChanged();
 }
@@ -479,7 +547,7 @@ uint64_t PreviewPopup::nextWakeupMs(uint64_t nowMs) const {
   uint64_t waitMs = UINT64_MAX;
   if ((visible_ || show_) && (animBgW_.running() || animBgH_.running()) &&
       surface_.isConfigured() && !surface_.isFramePending()) {
-    return 16;
+    waitMs = 16;
   }
   if (timerPending_)
     waitMs = std::min(waitMs, timerDueMs_ <= nowMs ? 0 : (timerDueMs_ - nowMs));

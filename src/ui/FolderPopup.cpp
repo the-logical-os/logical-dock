@@ -61,8 +61,7 @@ FolderPopup::FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg,
   }
 
   surface_.onConfigured = [this](int, int) {
-    if (show_ && !host_.isPopupClosing() && !closedByDrag_ &&
-        surface_.wlSurface()) {
+    if (show_ && !closing_ && !closedByDrag_ && surface_.wlSurface()) {
       wl_.addDismissableSurface(surface_.wlSurface(), [this]() {
         lastClearedAppId_ = targetAppId_;
         lastClearedTimeMs_ = lcore::steadyNowMs();
@@ -74,8 +73,10 @@ FolderPopup::FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg,
   surface_.onClosed = [this]() {
     show_ = false;
     visible_ = false;
+    closing_ = false;
     hasActionTarget_ = false;
-    host_.resetPopupAnimation();
+    revealProgress_.setImmediate(0.0);
+    resetDragState();
     if (onVisibilityChanged)
       onVisibilityChanged();
   };
@@ -104,7 +105,15 @@ FolderPopup::FolderPopup(ltk::wayland::AppLoop &wl, ConfigManager &cfg,
     }
     return false;
   };
+  host_.onBeforePointerMotion = [this](double, double) { return closing_; };
   host_.onBeforePointerButton = [this](const ltk::wayland::PointerButtonEvent &ev) {
+    if (closing_)
+      return true;
+    if (ev.button == ltk::kMouseLeft) {
+      leftButtonDown_ = ev.pressed;
+      if (!ev.pressed)
+        dragArmed_ = false;
+    }
     if (!ev.pressed && ev.button == ltk::kMouseMiddle && !hasActionTarget_) {
       for (const auto &kv : itemNodeIds_) {
         ltk::Rect r{};
@@ -184,7 +193,7 @@ void FolderPopup::openForFolder(zwlr_layer_surface_v1 *parentDockLayer,
   navStack_.clear();
   hasActionTarget_ = false;
   closedByDrag_ = false;
-  dragStarted_ = false;
+  resetDragState();
   statusToast_.clear();
   host_.setTheme(cfg_.theme());
 
@@ -199,7 +208,7 @@ void FolderPopup::openForFolder(zwlr_layer_surface_v1 *parentDockLayer,
     onVisibilityChanged();
 }
 
-void FolderPopup::close(uint64_t /*nowMs*/) {
+void FolderPopup::close(uint64_t nowMs) {
   if (!show_)
     return;
   show_ = false;
@@ -212,15 +221,18 @@ void FolderPopup::close(uint64_t /*nowMs*/) {
     closeSurface();
     return;
   }
+  closing_ = true;
+  revealProgress_.animateTo(0.0, SpringSpec::fastSpatial(), nowMs);
   if (onVisibilityChanged)
     onVisibilityChanged();
-  host_.closeToPivot([this]() { closeSurface(); });
+  host_.requestRedraw();
 }
 
 void FolderPopup::hideImmediate() {
   show_ = false;
+  closing_ = false;
   hasActionTarget_ = false;
-  host_.resetPopupAnimation();
+  revealProgress_.setImmediate(0.0);
   closeSurface();
 }
 
@@ -469,7 +481,7 @@ double FolderPopup::targetTotalHeight() const {
   return kHeaderHeight + 1.0 + animBodyHeight_.value() + kPopupPadding * 2.0;
 }
 
-void FolderPopup::openSurface(uint64_t /*nowMs*/) {
+void FolderPopup::openSurface(uint64_t nowMs) {
   const double elev = DockMetrics::kElevationMargin;
   double maxSurfH = kHeaderHeight + 1.0 + kMaxBodyHeight + kPopupPadding * 2.0 +
                     elev * 2.0 + 12.0;
@@ -498,9 +510,14 @@ void FolderPopup::openSurface(uint64_t /*nowMs*/) {
   } else if (!surface_.reposition(pcfg)) {
     closeSurface();
     surface_.create(pcfg);
+  } else if (surface_.setInputRect(pcfg.inputRect.x, pcfg.inputRect.y,
+                                   pcfg.inputRect.w, pcfg.inputRect.h)) {
+    surface_.commit();
   }
 
-  host_.openFromPivot({surfW * 0.5, surfH - elev});
+  closing_ = false;
+  double startR = visible_ ? std::clamp(revealProgress_.value(), 0.0, 1.0) : 0.0;
+  revealProgress_.animateFromTo(startR, 1.0, SpringSpec::fastSpatial(), nowMs);
   if (surface_.isConfigured() && surface_.wlSurface()) {
     wl_.addDismissableSurface(surface_.wlSurface(), [this]() {
       lastClearedAppId_ = targetAppId_;
@@ -529,6 +546,9 @@ void FolderPopup::closeSurface() {
   if (wasCreated)
     malloc_trim(0);
   visible_ = false;
+  closing_ = false;
+  revealProgress_.setImmediate(0.0);
+  resetDragState();
   if (onVisibilityChanged)
     onVisibilityChanged();
 }
@@ -547,12 +567,21 @@ void FolderPopup::tick(uint64_t nowMs) {
     host_.requestRedraw();
   }
 
-  if (!visible_ && !show_)
+  if (!visible_ && !show_ && !closing_)
     return;
 
   bool hAnim = animBodyHeight_.update(nowMs);
+  bool rAnim = revealProgress_.update(nowMs);
 
-  if (hAnim && surface_.isCreated() && !closedByDrag_) {
+  if (closing_) {
+    if (ltk::snapAnimations() || revealProgress_.value() <= 0.005 ||
+        !revealProgress_.running()) {
+      closeSurface();
+      return;
+    }
+  }
+
+  if (hAnim && surface_.isCreated() && !closedByDrag_ && !closing_) {
     const double elev = DockMetrics::kElevationMargin;
     double curH = targetTotalHeight();
     int boxY = static_cast<int>(std::floor(surface_.height() - elev - curH));
@@ -563,15 +592,16 @@ void FolderPopup::tick(uint64_t nowMs) {
     }
   }
 
-  if (hAnim && surface_.isCreated())
+  if ((hAnim || rAnim) && surface_.isCreated())
     host_.requestRedraw();
 }
 
 uint64_t FolderPopup::nextWakeupMs(uint64_t nowMs) const {
   uint64_t waitMs = UINT64_MAX;
-  if ((visible_ || show_) && animBodyHeight_.running() &&
+  if ((visible_ || show_ || closing_) &&
+      (animBodyHeight_.running() || revealProgress_.running()) &&
       surface_.isConfigured() && !surface_.isFramePending()) {
-    return 16;
+    waitMs = 16;
   }
   if (dirReloadAtMs_ > 0)
     waitMs = std::min(waitMs,
@@ -580,6 +610,17 @@ uint64_t FolderPopup::nextWakeupMs(uint64_t nowMs) const {
     waitMs = std::min(waitMs,
                       toastExpireMs_ <= nowMs ? 0 : (toastExpireMs_ - nowMs));
   return waitMs;
+}
+
+void FolderPopup::resetDragState() {
+  dragArmed_ = false;
+  dragStarted_ = false;
+  leftButtonDown_ = false;
+  dragAccumX_ = 0.0;
+  dragAccumY_ = 0.0;
+  host_.ui().pointerButton(ltk::kMouseLeft, false, -10000.0, -10000.0, 0,
+                           lcore::steadyNowMsF());
+  host_.ui().pointerLeave();
 }
 
 void FolderPopup::startDragForItem(const FileItem &item) {
@@ -600,6 +641,7 @@ void FolderPopup::startDragForItem(const FileItem &item) {
   if (surface_.clearInputRegion())
     surface_.commit();
   wl_.startOutgoingDrag(surface_.wlSurface(), payloads, px, iw, ih, istride);
+  resetDragState();
   close(lcore::steadyNowMs());
 }
 
@@ -642,7 +684,7 @@ void FolderPopup::buildDeclarativePopup(
     ltk::UiContext &ui, const std::string &folderTitle,
     const std::vector<FileItem> &items, IconTheme &icons, bool gridMode,
     bool sortByDate, bool showHidden, bool canGoBack, double bodyHeight,
-    double effProgress, bool dndHover, const std::string &toast,
+    double revealProgress, bool dndHover, const std::string &toast,
     bool hasActionOverlay, const FileItem &actionTarget,
     std::function<void()> onBack, std::function<void()> onToggleGrid,
     std::function<void()> onToggleSort, std::function<void()> onToggleHidden,
@@ -654,15 +696,13 @@ void FolderPopup::buildDeclarativePopup(
     std::function<void(int actionIdx)> onOverlayAction,
     std::function<void(const FileItem &, ltk::WidgetId)> onRecordItemId,
     std::function<void(ltk::WidgetId)> onRecordScrollId) {
-  if (effProgress <= 0.002)
+  double clampedReveal = std::clamp(revealProgress, 0.0, 1.0);
+  if (clampedReveal <= 0.002)
     return;
 
   const auto &theme = ui.theme();
   const double elev = DockMetrics::kElevationMargin;
-  const double paintAlpha = std::min(1.0, effProgress * 2.2);
-  const double scaleX = 0.90 + 0.10 * effProgress;
-  const double scaleY = 0.88 + 0.12 * effProgress;
-  const double slideY = (1.0 - effProgress) * 18.0;
+  const double paintAlpha = std::clamp(clampedReveal * 1.8, 0.0, 1.0);
 
   ui.box({.width = ltk::SizeSpec::Fill(),
           .height = ltk::SizeSpec::Fill(),
@@ -681,10 +721,8 @@ void FolderPopup::buildDeclarativePopup(
                            dndHover ? theme.primary : theme.layer0Border},
                 .shadow = {8.0, 2.0, theme.shadowSoft},
                 .opacity = paintAlpha,
-                .transform = {.translate = {0.0, slideY},
-                              .scaleX = scaleX,
-                              .scaleY = scaleY},
-                .clip = true},
+                .clip = true,
+                .heightReveal = clampedReveal},
                [&]() {
                  // Header toolbar
                  ui.row({.id = "folder_hdr",
@@ -1233,7 +1271,7 @@ void FolderPopup::buildDeclarativePopup(
 }
 
 void FolderPopup::buildUi(ltk::UiContext &ui) {
-  if (!visible_ && !show_ && !host_.isPopupClosing())
+  if (!visible_ && !show_ && !closing_)
     return;
   itemNodeIds_.clear();
   std::string title = currentPath_ == "/"
@@ -1241,7 +1279,8 @@ void FolderPopup::buildUi(ltk::UiContext &ui) {
                           : TaskbarApps::folderNameForPath(currentPath_);
   buildDeclarativePopup(
       ui, title, items_, icons_, gridMode(), sortByDate(), showHidden(),
-      !navStack_.empty(), animBodyHeight_.value(), 1.0, dndHoverOverPopup_,
+      !navStack_.empty(), animBodyHeight_.value(),
+      std::clamp(revealProgress_.value(), 0.0, 1.0), dndHoverOverPopup_,
       statusToast_, hasActionTarget_, actionTarget_,
       [this]() { navigateBack(); },
       [this]() {
@@ -1296,15 +1335,20 @@ void FolderPopup::buildUi(ltk::UiContext &ui) {
       [this](const FileItem &it, ltk::Vec2 delta, int phase) {
         if (phase == 0) {
           dragStarted_ = false;
-          dragAccumX_ = dragAccumY_ = 0.0;
-        } else if (phase == 1 && !dragStarted_ && !hasActionTarget_) {
+          dragArmed_ = leftButtonDown_ && !hasActionTarget_ && !closing_;
+          dragAccumX_ = dragArmed_ ? delta.x : 0.0;
+          dragAccumY_ = dragArmed_ ? delta.y : 0.0;
+        } else if (phase == 1 && dragArmed_ && !dragStarted_ &&
+                   !hasActionTarget_ && !closing_) {
           dragAccumX_ += delta.x;
           dragAccumY_ += delta.y;
           if (std::hypot(dragAccumX_, dragAccumY_) > 7.0) {
             dragStarted_ = true;
+            dragArmed_ = false;
             startDragForItem(it);
           }
         } else if (phase == 2) {
+          dragArmed_ = false;
           dragStarted_ = false;
           dragAccumX_ = dragAccumY_ = 0.0;
         }

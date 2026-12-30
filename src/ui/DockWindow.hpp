@@ -109,18 +109,24 @@ private:
                               uint64_t nowMs);
   bool syncProgressAnimations(uint64_t nowMs);
   void syncAppsExtraWidth(uint64_t nowMs);
-  void updateTooltipState(uint64_t nowMs);
+  void updateTooltipState(uint64_t nowMs,
+                          const std::vector<LayoutSlot> *precomputedSlots = nullptr);
   void setDesiredCursor(ltk::wayland::CursorKind kind);
+  void refreshCachedBottomOffset();
+  void restoreSquishedIcons(uint64_t nowMs, const std::string &excludeKey = "");
   void rebuildModelFromToplevels(uint64_t nowMs);
   double popupAnchorYFromBottom(bool refreshOffset = false);
 
   void buildDockUi(ltk::UiContext &ui);
   void buildDragOverlayUi(ltk::UiContext &ui);
   void updateDragOverlaySurface(bool forceRedraw = false);
-  void updateInputRegionAndExclusiveZone();
+  void updateInputRegionAndExclusiveZone(
+      const Rect *precomputedBgRect = nullptr);
 
   void handlePointerLeave();
-  void handlePointerMotion(double x, double y);
+  void handlePointerMotion(double x, double y,
+                           std::vector<LayoutSlot> *outSlots = nullptr,
+                           Rect *outBgRect = nullptr);
   void handlePointerButton(uint32_t button, bool pressed, double x, double y);
 
   void handleDndEnter(double x, double y, const std::vector<std::string> &uris);
@@ -128,13 +134,14 @@ private:
   void handleDndLeave();
   void handleDndDrop(double x, double y, const std::vector<std::string> &uris);
 
-  void triggerAppClick(const TaskbarAppEntry &entry, ButtonAnimState &anim,
-                       uint64_t nowMs);
+  void triggerAppClick(const LayoutSlot &slot, double bgY,
+                       ButtonAnimState &anim, uint64_t nowMs);
   void triggerButtonAnim(ButtonAnimState &anim, bool isRunning, uint64_t nowMs);
   void triggerRipple(ButtonAnimState &anim, double localX, double localY,
                      uint64_t nowMs);
   void fadeRipple(ButtonAnimState &anim, uint64_t nowMs);
-  void openContextMenuForSlot(const LayoutSlot &slot, uint64_t nowMs);
+  void openContextMenuForSlot(const LayoutSlot &slot, double bgY,
+                              uint64_t nowMs);
 
   double effectiveDockHeight() const;
   double dockScale() const;

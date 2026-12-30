@@ -1,14 +1,13 @@
 #include "ui/ContextMenu.hpp"
 
+#include <logical-core/String.hpp>
 #include <logical-core/Time.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <csignal>
-#include <fcntl.h>
 #include <malloc.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <poll.h>
 
 namespace ldock::ui {
 
@@ -20,8 +19,15 @@ ContextMenu::ContextMenu(ltk::wayland::AppLoop &wl,
     : wl_(wl), toplevels_(toplevels), cfg_(cfg), icons_(icons),
       desktop_(desktop), taskbar_(taskbar), hypr_(hypr), surface_(wl),
       host_(wl, surface_, cfg.theme()) {
+  int wakeFd = pickerRunner_.wakeupFd();
+  if (wakeFd >= 0) {
+    pickerWatch_ = wl_.watchFd(wakeFd, POLLIN, [this](int, short) {
+      pickerRunner_.processCompleted();
+    });
+  }
+
   surface_.onConfigured = [this](int, int) {
-    if (show_ && !host_.isPopupClosing() && surface_.wlSurface()) {
+    if (show_ && !closing_ && surface_.wlSurface()) {
       wl_.addDismissableSurface(surface_.wlSurface(),
                                 [this]() { close(lcore::steadyNowMs()); });
     }
@@ -30,10 +36,15 @@ ContextMenu::ContextMenu(ltk::wayland::AppLoop &wl,
   surface_.onClosed = [this]() {
     show_ = false;
     visible_ = false;
-    host_.resetPopupAnimation();
+    closing_ = false;
+    revealProgress_.setImmediate(0.0);
+    revealAlpha_.setImmediate(0.0);
     if (onVisibilityChanged)
       onVisibilityChanged();
   };
+  host_.onBeforePointerMotion = [this](double, double) { return closing_; };
+  host_.onBeforePointerButton =
+      [this](const ltk::wayland::PointerButtonEvent &) { return closing_; };
   host_.setBuild([this](ltk::UiContext &ui) { buildUi(ui); });
 }
 
@@ -41,11 +52,9 @@ ContextMenu::~ContextMenu() {
   surface_.onConfigured = nullptr;
   surface_.onClosed = nullptr;
   closeSurface();
-  closePickerPipe();
-  if (pickerPid_ > 0) {
-    int st = 0;
-    waitpid(pickerPid_, &st, WNOHANG);
-    pickerPid_ = -1;
+  if (pickerWatch_ != 0) {
+    wl_.unwatchFd(pickerWatch_);
+    pickerWatch_ = 0;
   }
 }
 
@@ -71,7 +80,7 @@ void ContextMenu::open(zwlr_layer_surface_v1 *parentDockLayer, int anchorLocalX,
     onVisibilityChanged();
 }
 
-void ContextMenu::close(uint64_t /*nowMs*/) {
+void ContextMenu::close(uint64_t nowMs) {
   if (!show_)
     return;
   show_ = false;
@@ -83,14 +92,19 @@ void ContextMenu::close(uint64_t /*nowMs*/) {
     closeSurface();
     return;
   }
+  closing_ = true;
+  revealProgress_.animateTo(0.0, SpringSpec::fastSpatial(), nowMs);
+  revealAlpha_.animateTo(0.0, SpringSpec::fastEffects(), nowMs);
   if (onVisibilityChanged)
     onVisibilityChanged();
-  host_.closeToPivot([this]() { closeSurface(); });
+  host_.requestRedraw();
 }
 
 void ContextMenu::hideImmediate() {
   show_ = false;
-  host_.resetPopupAnimation();
+  closing_ = false;
+  revealProgress_.setImmediate(0.0);
+  revealAlpha_.setImmediate(0.0);
   closeSurface();
 }
 
@@ -325,7 +339,12 @@ void ContextMenu::rebuildItems() {
 }
 
 void ContextMenu::buildUi(ltk::UiContext &ui) {
-  if (!visible_ && !show_ && !host_.isPopupClosing())
+  if (!visible_ && !show_ && !closing_)
+    return;
+
+  double rev = std::clamp(revealProgress_.value(), 0.0, 1.0);
+  double alpha = std::clamp(revealAlpha_.value(), 0.0, 1.0);
+  if (rev <= 0.002 || alpha <= 0.002)
     return;
 
   const auto &theme = ui.theme();
@@ -346,8 +365,9 @@ void ContextMenu::buildUi(ltk::UiContext &ui) {
                       .bg = theme.layer0,
                       .border = {1.0, theme.layer0Border},
                       .shadow = {7.0, 2.0, theme.shadowSoft},
-                      .opacity = 1.0,
-                      .clip = true},
+                      .opacity = alpha,
+                      .clip = true,
+                      .heightReveal = rev},
                      [&]() {
                        for (size_t i = 0; i < items_.size(); ++i) {
                          const auto &it = items_[i];
@@ -389,7 +409,7 @@ void ContextMenu::buildUi(ltk::UiContext &ui) {
                                                               : theme.onLayer0);
 
                          ltk::InteractOpts interact;
-                         interact.enabled = true;
+                         interact.enabled = show_ && !closing_;
                          interact.cursor = ltk::Cursor::Pointer;
                          interact.onHover = [&hov](bool h) { hov = h; };
                          interact.onPress = [&prs](bool p) { prs = p; };
@@ -440,7 +460,7 @@ void ContextMenu::buildUi(ltk::UiContext &ui) {
          });
 }
 
-void ContextMenu::openSurface(uint64_t /*nowMs*/) {
+void ContextMenu::openSurface(uint64_t nowMs) {
   const double elev = DockMetrics::kElevationMargin;
   int surfW = static_cast<int>(std::ceil(menuW_ + elev * 2.0));
   int surfH = static_cast<int>(std::ceil(menuH_ + elev * 2.0));
@@ -464,9 +484,16 @@ void ContextMenu::openSurface(uint64_t /*nowMs*/) {
   } else if (!surface_.reposition(pcfg)) {
     closeSurface();
     surface_.create(pcfg);
+  } else if (surface_.setInputRect(pcfg.inputRect.x, pcfg.inputRect.y,
+                                   pcfg.inputRect.w, pcfg.inputRect.h)) {
+    surface_.commit();
   }
 
-  host_.openFromPivot({surfW * 0.5, surfH - elev});
+  closing_ = false;
+  double startR = visible_ ? std::clamp(revealProgress_.value(), 0.0, 1.0) : 0.0;
+  double startA = visible_ ? std::clamp(revealAlpha_.value(), 0.0, 1.0) : 0.0;
+  revealProgress_.animateFromTo(startR, 1.0, SpringSpec::fastSpatial(), nowMs);
+  revealAlpha_.animateFromTo(startA, 1.0, SpringSpec::fastEffects(), nowMs);
   if (surface_.isConfigured() && surface_.wlSurface()) {
     wl_.addDismissableSurface(surface_.wlSurface(),
                               [this]() { close(lcore::steadyNowMs()); });
@@ -484,90 +511,58 @@ void ContextMenu::closeSurface() {
     malloc_trim(0);
   }
   visible_ = false;
+  closing_ = false;
+  revealProgress_.setImmediate(0.0);
+  revealAlpha_.setImmediate(0.0);
   if (onVisibilityChanged)
     onVisibilityChanged();
 }
 
-void ContextMenu::tick(uint64_t nowMs) { pollFolderPicker(nowMs); }
+void ContextMenu::tick(uint64_t nowMs) {
+  if (!visible_ && !show_ && !closing_)
+    return;
+  bool rAnim = revealProgress_.update(nowMs);
+  bool aAnim = revealAlpha_.update(nowMs);
+  if (closing_) {
+    if (ltk::snapAnimations() ||
+        (revealProgress_.value() <= 0.005 && revealAlpha_.value() <= 0.01) ||
+        (!revealProgress_.running() && !revealAlpha_.running())) {
+      closeSurface();
+      return;
+    }
+  }
+  if ((rAnim || aAnim) && surface_.isCreated())
+    host_.requestRedraw();
+}
 
 uint64_t ContextMenu::nextWakeupMs(uint64_t /*nowMs*/) const {
+  if ((visible_ || show_ || closing_) &&
+      (revealProgress_.running() || revealAlpha_.running()) &&
+      surface_.isConfigured() && !surface_.isFramePending()) {
+    return 16;
+  }
   return UINT64_MAX;
 }
 
 void ContextMenu::launchFolderPicker() {
-  if (pickerPipeFd_ >= 0)
+  if (pickerRunning_)
     return;
-  int pfd[2];
-  if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0)
-    return;
-
-  pid_t pid = fork();
-  if (pid == 0) {
-    dup2(pfd[1], STDOUT_FILENO);
-    close(pfd[0]);
-    close(pfd[1]);
-    execl("/bin/sh", "sh", "-c",
-          "if command -v zenity >/dev/null 2>&1; then exec zenity "
-          "--file-selection --directory --title='Select folder to pin'; "
-          "else exec kdialog --getexistingdirectory ~; fi",
-          nullptr);
-    _exit(127);
-  }
-  close(pfd[1]);
-  if (pid < 0) {
-    close(pfd[0]);
-    return;
-  }
-  pickerPipeFd_ = pfd[0];
-  pickerPid_ = pid;
-  pickerBuf_.clear();
-  pickerWatch_ = wl_.watchFd(pickerPipeFd_, POLLIN | POLLHUP,
-                             [this](int, short) {
-                               pollFolderPicker(lcore::steadyNowMs());
-                             });
-}
-
-void ContextMenu::closePickerPipe() {
-  if (pickerWatch_ != 0) {
-    wl_.unwatchFd(pickerWatch_);
-    pickerWatch_ = 0;
-  }
-  if (pickerPipeFd_ >= 0) {
-    close(pickerPipeFd_);
-    pickerPipeFd_ = -1;
-  }
-}
-
-void ContextMenu::pollFolderPicker(uint64_t nowMs) {
-  if (pickerPipeFd_ < 0)
-    return;
-  char buf[1024];
-  while (true) {
-    ssize_t n = read(pickerPipeFd_, buf, sizeof(buf));
-    if (n > 0) {
-      pickerBuf_.append(buf, static_cast<size_t>(n));
-    } else if (n == 0) {
-      closePickerPipe();
-      if (pickerPid_ > 0) {
-        int st = 0;
-        waitpid(pickerPid_, &st, WNOHANG);
-        pickerPid_ = -1;
-      }
-      while (!pickerBuf_.empty() &&
-             (pickerBuf_.back() == '\n' || pickerBuf_.back() == '\r')) {
-        pickerBuf_.pop_back();
-      }
-      if (!pickerBuf_.empty()) {
-        taskbar_.pinFolder(pickerBuf_, -1, nowMs);
-        if (onModelChanged)
-          onModelChanged();
-      }
-      pickerBuf_.clear();
-      break;
-    } else {
-      break;
-    }
-  }
+  pickerRunning_ = true;
+  pickerRunner_.runShellAsync(
+      "if command -v zenity >/dev/null 2>&1; then exec zenity "
+      "--file-selection --directory --title='Select folder to pin'; "
+      "else exec kdialog --getexistingdirectory ~; fi",
+      [this](int exitCode, std::string output) {
+        pickerRunning_ = false;
+        if (exitCode != 0)
+          return;
+        std::string picked = lcore::trimCopy(output);
+        if (!picked.empty()) {
+          taskbar_.pinFolder(picked, -1, lcore::steadyNowMs());
+          if (onModelChanged)
+            onModelChanged();
+        }
+      });
 }
 
 } // namespace ldock::ui

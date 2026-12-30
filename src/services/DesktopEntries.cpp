@@ -1,3 +1,4 @@
+#include <logical-core/ProcessRunner.hpp>
 #include <logical-core/String.hpp>
 #include "services/DesktopEntries.hpp"
 #include "core/ConfigManager.hpp"
@@ -8,19 +9,13 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <sys/wait.h>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
 namespace ldock {
 
 std::string DesktopEntries::toLower(const std::string &s) {
-  std::string out = s;
-  for (char &c : out) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return out;
+  return lcore::toLowerCopy(s);
 }
 
 std::string DesktopEntries::toTitleCase(const std::string &s) {
@@ -39,16 +34,6 @@ std::string DesktopEntries::toTitleCase(const std::string &s) {
     }
   }
   return out;
-}
-
-static std::string trim(const std::string &s) {
-  size_t a = 0;
-  while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a])))
-    ++a;
-  size_t b = s.size();
-  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])))
-    --b;
-  return s.substr(a, b - a);
 }
 
 static std::string extractExecBasenameLower(const std::string &execLine) {
@@ -191,7 +176,7 @@ DesktopEntries::parseDesktopFile(const std::string &filePath,
   std::string line;
   bool hidden = false;
   while (std::getline(ifs, line)) {
-    line = trim(line);
+    line = lcore::trimCopy(line);
     if (line.empty() || line[0] == '#')
       continue;
 
@@ -214,8 +199,8 @@ DesktopEntries::parseDesktopFile(const std::string &filePath,
     auto eq = line.find('=');
     if (eq == std::string::npos)
       continue;
-    std::string key = trim(line.substr(0, eq));
-    std::string val = trim(line.substr(eq + 1));
+    std::string key = lcore::trimCopy(line.substr(0, eq));
+    std::string val = lcore::trimCopy(line.substr(eq + 1));
 
     if (sec == SecMain) {
       if (key == "Type" && val != "Application") {
@@ -568,61 +553,19 @@ void DesktopEntries::executeCommand(const std::string &execLine,
       expandDesktopExecArgs(execLine, iconName, displayName, desktopPath);
   if (args.empty())
     return;
-
-  // Build argv strictly before fork() to avoid post-fork heap allocations.
-  std::vector<char *> cargs;
-  cargs.reserve(args.size() + 1);
-  for (const auto &a : args)
-    cargs.push_back(const_cast<char *>(a.c_str()));
-  cargs.push_back(nullptr);
-
-  pid_t pid = fork();
-  if (pid == 0) {
-    setsid();
-    // Double-fork so child is reparented to init and never becomes a zombie
-    pid_t pid2 = fork();
-    if (pid2 == 0) {
-      if (!workingDir.empty()) {
-        if (chdir(workingDir.c_str()) != 0) {
-        }
-      }
-      execvp(cargs[0], cargs.data());
-      _exit(127);
-    }
-    _exit(0);
-  } else if (pid > 0) {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }
+  lcore::ProcessRunner::spawnDetached(args, workingDir);
 }
 
 void DesktopEntries::execDetached(const std::vector<std::string> &args) {
   if (args.empty())
     return;
-
-  std::vector<char *> cargs;
-  cargs.reserve(args.size() + 1);
-  for (const auto &a : args)
-    cargs.push_back(const_cast<char *>(a.c_str()));
-  cargs.push_back(nullptr);
-
-  pid_t pid = fork();
-  if (pid == 0) {
-    setsid();
-    pid_t pid2 = fork();
-    if (pid2 == 0) {
-      execvp(cargs[0], cargs.data());
-      _exit(127);
-    }
-    _exit(0);
-  } else if (pid > 0) {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }
+  lcore::ProcessRunner::spawnDetached(args);
 }
 
 void DesktopEntries::execShell(const std::string &cmd) {
-  execDetached({"sh", "-c", cmd});
+  if (cmd.empty())
+    return;
+  lcore::ProcessRunner::spawnShellDetached(cmd);
 }
 
 } // namespace ldock

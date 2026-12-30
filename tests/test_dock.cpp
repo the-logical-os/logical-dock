@@ -37,6 +37,8 @@ void testTaskbarAndUriHelpers() {
         "Downloads");
   CHECK(ldock::TaskbarApps::normalizeId("org.kde.Dolphin") ==
         "org.kde.dolphin");
+  CHECK(ldock::DesktopEntries::toLower("Org.KDE.Dolphin") ==
+        "org.kde.dolphin");
 
   auto uris = ldock::parseUriList(
       "# comment\r\nfile:///tmp/My%20Folder/\r\n\r\nfile:///tmp/test.txt\n");
@@ -80,8 +82,8 @@ void testThemeAndSnapshots() {
   ldock::IconTheme icons;
   std::filesystem::create_directories(LDOCK_SNAPSHOT_DIR);
 
-  // 1. Declarative Dock strip snapshot (with hover magnification, progress bar,
-  // active window dots, separator, folder pin, and tooltip)
+  // 1. Declarative Dock strip snapshot (progress bar, active window dots,
+  // separator, folder pin, and tooltip)
   {
     std::vector<ldock::ui::DockWindow::SnapshotItem> items = {
         {"org.kde.dolphin", "system-file-manager", 1, true, false, false, {}},
@@ -138,6 +140,21 @@ void testThemeAndSnapshots() {
         std::string(LDOCK_SNAPSHOT_DIR) + "/dock_folder_popup.png";
     CHECK(painter.savePng(outPath));
     CHECK(painter.samplePixel(200, 180).a > 0.5);
+
+    // Partial and zero vertical clip reveals must render cleanly without crashing.
+    ui.beginFrame(400, 320, 16.0, theme);
+    ldock::ui::FolderPopup::buildDeclarativePopup(
+        ui, "Downloads", files, icons, true, true, false, true, 210.0, 0.5,
+        false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {});
+    ui.endFrame(painter);
+
+    ui.beginFrame(400, 320, 32.0, theme);
+    ldock::ui::FolderPopup::buildDeclarativePopup(
+        ui, "Downloads", files, icons, true, true, false, true, 210.0, 0.0,
+        false, "Path copied", false, emptyTarget, {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {});
+    ui.endFrame(painter);
   }
 }
 

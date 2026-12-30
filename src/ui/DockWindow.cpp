@@ -284,21 +284,20 @@ DockWindow::DockWindow(ltk::wayland::AppLoop &wl,
     if (hostEnter)
       hostEnter(x, y);
     dockHovered_ = true;
-    handlePointerMotion(x, y);
-    dockHost_.requestRedraw();
-  };
-  auto hostPaint = dockSurface_.onPaint;
-  dockSurface_.onPaint = [this, hostPaint = std::move(hostPaint)](
-                             const ltk::wayland::PixelBufferView &buf) {
-    if (hostPaint)
-      hostPaint(buf);
-    if (isDraggingApp_ || isResizingDock_)
+    if (isResizingDock_) {
+      desiredCursor_ = ltk::wayland::CursorKind::ResizeNS;
       wl_.setCursor(desiredCursor_);
+    } else if (isDraggingApp_) {
+      desiredCursor_ = ltk::wayland::CursorKind::Grabbing;
+      wl_.setCursor(desiredCursor_);
+    } else {
+      desiredCursor_ = ltk::wayland::CursorKind::Default;
+    }
+    handlePointerMotion(x, y);
   };
 
   dockSurface_.onConfigured = [this](int, int) {
-    cachedSurfBottomOffset_ =
-        hypr_.layerBottomOffset(outputName_, "logical-dock");
+    refreshCachedBottomOffset();
     updateInputRegionAndExclusiveZone();
     dockHost_.requestRedraw();
   };
@@ -600,7 +599,8 @@ bool DockWindow::syncProgressAnimations(uint64_t nowMs) {
   return changed;
 }
 
-void DockWindow::updateTooltipState(uint64_t nowMs) {
+void DockWindow::updateTooltipState(
+    uint64_t nowMs, const std::vector<LayoutSlot> *precomputedSlots) {
   std::string nextKey;
   std::string nextText;
   double nextCenterX = tooltipCenterX_;
@@ -611,9 +611,14 @@ void DockWindow::updateTooltipState(uint64_t nowMs) {
                       !externalFolderDragActive_;
 
   if (allowTooltip) {
-    std::vector<LayoutSlot> slots;
-    double bgX, bgW, bgY, bgH, appsX, appsW;
-    computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+    std::vector<LayoutSlot> localSlots;
+    const std::vector<LayoutSlot> *slotsPtr = precomputedSlots;
+    if (!slotsPtr) {
+      double bgX, bgW, bgY, bgH, appsX, appsW;
+      computeSlots(localSlots, bgX, bgW, bgY, bgH, appsX, appsW);
+      slotsPtr = &localSlots;
+    }
+    const auto &slots = *slotsPtr;
 
     if (searchHovered_ && cfg_.config().searchStyle == "icon") {
       for (const auto &s : slots) {
@@ -686,15 +691,17 @@ void DockWindow::onModelUpdated(uint64_t nowMs) {
 
   syncAppsExtraWidth(nowMs);
   syncProgressAnimations(nowMs);
-  updateTooltipState(nowMs);
   syncSurfaceSize();
-  updateInputRegionAndExclusiveZone();
+
+  std::vector<LayoutSlot> slots;
+  double bgX = 0, bgW = 0, bgY = 0, bgH = 0, appsX = 0, appsW = 0;
+  computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+  Rect bgRect{bgX, bgY, bgW, bgH};
+  updateTooltipState(nowMs, &slots);
+  updateInputRegionAndExclusiveZone(&bgRect);
 
   if (previewPopup_.isShowing()) {
     bool found = false;
-    std::vector<LayoutSlot> slots;
-    double bgX, bgW, bgY, bgH, appsX, appsW;
-    computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
     for (const auto &s : slots) {
       if (s.kind == LayoutSlot::Kind::AppEntry &&
           s.entry.appId == previewPopup_.appId()) {
@@ -767,6 +774,7 @@ void DockWindow::onConfigOrThemeChanged(uint64_t nowMs) {
   searchWidthAnim_.animateTo(sw, SpringSpec::PixelFast(), nowMs);
 
   syncSurfaceSize();
+  refreshCachedBottomOffset();
   updateInputRegionAndExclusiveZone();
   dockHost_.requestRedraw();
 }
@@ -899,7 +907,8 @@ void DockWindow::computeSlots(std::vector<LayoutSlot> &outSlots,
   }
 }
 
-void DockWindow::updateInputRegionAndExclusiveZone() {
+void DockWindow::updateInputRegionAndExclusiveZone(
+    const Rect *precomputedBgRect) {
   if (!dockSurface_.isCreated())
     return;
   const auto &cfg = cfg_.config();
@@ -925,9 +934,17 @@ void DockWindow::updateInputRegionAndExclusiveZone() {
     changed = true;
   }
 
-  std::vector<LayoutSlot> slots;
-  double bgX, bgW, bgY, bgH, appsX, appsW;
-  computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+  double bgX = 0, bgW = 0, bgY = 0, bgH = 0;
+  if (precomputedBgRect) {
+    bgX = precomputedBgRect->x;
+    bgY = precomputedBgRect->y;
+    bgW = precomputedBgRect->w;
+    bgH = precomputedBgRect->h;
+  } else {
+    std::vector<LayoutSlot> slots;
+    double appsX, appsW;
+    computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+  }
 
   int surfW = dockSurface_.width();
   int surfH = dockSurface_.height();
@@ -949,7 +966,8 @@ void DockWindow::updateInputRegionAndExclusiveZone() {
 }
 
 void DockWindow::tick(uint64_t nowMs) {
-  if (startupStaggerActive_ && (nowMs - startupMs_) >= 1200) {
+  if (startupStaggerActive_ &&
+      (ltk::snapAnimations() || (nowMs - startupMs_) >= 1200)) {
     startupStaggerActive_ = false;
     malloc_trim(0);
   }
@@ -1036,6 +1054,7 @@ void DockWindow::tick(uint64_t nowMs) {
       dragFloatingActive_ = false;
       snapCommitPending_ = false;
       draggingAppId_.clear();
+      dragOutsideIconName_.clear();
       dragSourceIndex_ = -1;
       dragTargetIndex_ = -1;
       dragOutsideDock_ = false;
@@ -1060,6 +1079,7 @@ void DockWindow::tick(uint64_t nowMs) {
       dragPoofActive_ = false;
       dragOutsideDock_ = false;
       dragFloatingActive_ = false;
+      dragOutsideIconName_.clear();
       updateDragOverlaySurface();
     } else {
       updateDragOverlaySurface(true);
@@ -1160,13 +1180,13 @@ uint64_t DockWindow::nextWakeupMs(uint64_t nowMs) const {
 
   if (dockAnimRunning && dockSurface_.isConfigured() &&
       !dockSurface_.isFramePending()) {
-    return 16;
+    waitMs = std::min<uint64_t>(waitMs, 16);
   }
   if (dragAnimRunning &&
       (!dragOverlaySurface_.isCreated() ||
        (dragOverlaySurface_.isConfigured() &&
         !dragOverlaySurface_.isFramePending()))) {
-    return 16;
+    waitMs = std::min<uint64_t>(waitMs, 16);
   }
   if (dndActivateDueMs_ > 0)
     waitMs = std::min(waitMs,
@@ -1182,8 +1202,31 @@ uint64_t DockWindow::nextWakeupMs(uint64_t nowMs) const {
 void DockWindow::requestRedraw() { dockHost_.requestRedraw(); }
 
 void DockWindow::setDesiredCursor(ltk::wayland::CursorKind kind) {
+  if (desiredCursor_ == kind)
+    return;
   desiredCursor_ = kind;
   wl_.setCursor(kind);
+}
+
+void DockWindow::refreshCachedBottomOffset() {
+  cachedSurfBottomOffset_ =
+      hypr_.layerBottomOffset(outputName_, "logical-dock");
+}
+
+void DockWindow::restoreSquishedIcons(uint64_t nowMs,
+                                      const std::string &excludeKey) {
+  for (auto &kv : animStates_) {
+    if (kv.first == excludeKey)
+      continue;
+    auto &st = kv.second;
+    if (st.popPhase == 0 &&
+        (st.iconScale.target() < 0.99 || st.iconScale.value() < 0.99)) {
+      st.iconScale.animateTo(1.0, 90.0, EasingType::OutQuad, nowMs);
+    }
+    if (st.popPhase == 0 && std::abs(st.iconY.target()) > 1e-4) {
+      st.iconY.animateTo(0.0, 90.0, EasingType::OutQuad, nowMs);
+    }
+  }
 }
 
 void DockWindow::setPinned(bool pinned) {
@@ -1380,7 +1423,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                            .bg = sepColor});
                                  });
 
-                          // 3. Apps button (unclipped Canvas + spring hover mag)
+                          // 3. Apps button
                           double appsWVal =
                               tileSize + (squircle ? 2.0 : 4.0) * scale;
                           bool appsHov = !isDraggingApp_ &&
@@ -1389,21 +1432,18 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
 
                           const ltk::Theme *themePtr = &theme;
                           const bool monoIcons = cfg.monochromeIcons;
-                          const double padOut = 16.0 * scale;
                           ui.box({.width = ltk::SizeSpec::Fixed(appsWVal),
                                   .height = ltk::SizeSpec::Fixed(bgH),
                                   .align = ltk::Align::Center,
                                   .justify = ltk::Justify::Center},
                                  [&]() {
                                    ui.canvas(
-                                       ltk::SizeSpec::Fixed(appsWVal +
-                                                            padOut * 2.0),
-                                       ltk::SizeSpec::Fixed(bgH + padOut * 2.0),
+                                       ltk::SizeSpec::Fixed(appsWVal),
+                                       ltk::SizeSpec::Fixed(bgH),
                                        [themePtr, squircle, scale, tileSize,
                                         squircleRadius, squircleIconSize,
                                         normalIconSize, appsHov, monoIcons,
-                                        now, padOut,
-                                        appsWVal, bgH,
+                                        now,
                                         aEy = appsSt.entranceY.value(),
                                         aEo = appsSt.entranceOpacity.value(),
                                         aEs = appsSt.entranceScale.value(),
@@ -1414,13 +1454,10 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                         aRcx = appsSt.rippleCenterX,
                                         aRcy = appsSt.rippleCenterY](
                                            ltk::Painter &p, ltk::Rect cr) {
-                                         ltk::Rect r{cr.x + padOut,
-                                                     cr.y + padOut, appsWVal,
-                                                     bgH};
                                          const double zDots[3]{0.0, 0.0, 0.0};
                                          ProgressInfo none{};
                                          drawDockTileVisual(
-                                             p, r, *themePtr, squircle, scale,
+                                             p, cr, *themePtr, squircle, scale,
                                              tileSize, squircleRadius,
                                              squircleIconSize, normalIconSize,
                                              true, false, false, appsHov, false,
@@ -1552,7 +1589,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                             }
                           }
 
-                          // 5. Dock apps strip with spring hover magnification
+                          // 5. Dock apps strip
                           const auto &entries = taskbar_.dockEntries();
                           if (!entries.empty() && appsW > 0.5) {
                             bool hasPinned = !cfg.pinnedApps.empty();
@@ -1667,30 +1704,15 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                       dotATgt[di] = act ? 1.0 : 0.0;
                                     }
 
-                                    double fbw =
-                                        startupStaggerActive_
-                                            ? ui.animate(
-                                                  "ind_fbar", fbarTgt,
-                                                  SpringSpec::PixelFast())
-                                            : ui.animateFrom(
-                                                  "ind_fbar", 0.0, fbarTgt,
-                                                  SpringSpec::PixelFast());
-                                    double sds =
-                                        startupStaggerActive_
-                                            ? ui.animate(
-                                                  "ind_sq_sz", sqSzTgt,
-                                                  SpringSpec::PixelFast())
-                                            : ui.animateFrom(
-                                                  "ind_sq_sz", 4.0, sqSzTgt,
-                                                  SpringSpec::PixelFast());
-                                    double sda =
-                                        startupStaggerActive_
-                                            ? ui.animate(
-                                                  "ind_sq_act", sqActTgt,
-                                                  SpringSpec::fastEffects())
-                                            : ui.animateFrom(
-                                                  "ind_sq_act", 0.0, sqActTgt,
-                                                  SpringSpec::fastEffects());
+                                    double fbw = ui.animate(
+                                        "ind_fbar", fbarTgt,
+                                        SpringSpec::PixelFast());
+                                    double sds = ui.animate(
+                                        "ind_sq_sz", sqSzTgt,
+                                        SpringSpec::PixelFast());
+                                    double sda = ui.animate(
+                                        "ind_sq_act", sqActTgt,
+                                        SpringSpec::fastEffects());
                                     double dws[3]{};
                                     double das[3]{};
                                     static constexpr const char *kDotWKeys[3] = {
@@ -1700,24 +1722,12 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                         "ind_dot_a0", "ind_dot_a1",
                                         "ind_dot_a2"};
                                     for (int di = 0; di < 3; ++di) {
-                                      dws[di] =
-                                          startupStaggerActive_
-                                              ? ui.animate(
-                                                    kDotWKeys[di], dotWTgt[di],
-                                                    SpringSpec::PixelFast())
-                                              : ui.animateFrom(
-                                                    kDotWKeys[di], 0.0,
-                                                    dotWTgt[di],
-                                                    SpringSpec::PixelFast());
-                                      das[di] =
-                                          startupStaggerActive_
-                                              ? ui.animate(
-                                                    kDotAKeys[di], dotATgt[di],
-                                                    SpringSpec::fastEffects())
-                                              : ui.animateFrom(
-                                                    kDotAKeys[di], 0.0,
-                                                    dotATgt[di],
-                                                    SpringSpec::fastEffects());
+                                      dws[di] = ui.animate(
+                                          kDotWKeys[di], dotWTgt[di],
+                                          SpringSpec::PixelFast());
+                                      das[di] = ui.animate(
+                                          kDotAKeys[di], dotATgt[di],
+                                          SpringSpec::fastEffects());
                                     }
                                     double shift = st.shiftX.value();
 
@@ -1732,17 +1742,15 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                           const ltk::Theme *tPtr = &theme;
                                           const bool mono = cfg.monochromeIcons;
                                           ui.canvas(
-                                              ltk::SizeSpec::Fixed(
-                                                  slotW + padOut * 2.0),
-                                              ltk::SizeSpec::Fixed(
-                                                  bgH + padOut * 2.0),
+                                              ltk::SizeSpec::Fixed(slotW),
+                                              ltk::SizeSpec::Fixed(bgH),
                                               [tPtr, squircle, scale, tileSize,
                                                squircleRadius, squircleIconSize,
                                                normalIconSize, mono, now,
                                                isFolder, isFolderOpen, isHov,
                                                hasWin, iconImg,
-                                               bdImg, dws, das, padOut, slotW,
-                                               bgH, pi = st.lastProgress,
+                                               bdImg, dws, das,
+                                               pi = st.lastProgress,
                                                pv = st.progressWidth.value(),
                                                ey = st.entranceY.value(),
                                                eo = st.entranceOpacity.value(),
@@ -1755,11 +1763,8 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                                rcy = st.rippleCenterY, sds, sda,
                                                fbw](ltk::Painter &p,
                                                     ltk::Rect cr) {
-                                                ltk::Rect r{cr.x + padOut,
-                                                            cr.y + padOut,
-                                                            slotW, bgH};
                                                 drawDockTileVisual(
-                                                    p, r, *tPtr, squircle,
+                                                    p, cr, *tPtr, squircle,
                                                     scale, tileSize,
                                                     squircleRadius,
                                                     squircleIconSize,
@@ -1829,7 +1834,6 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
   const double normalIconSize = tileSize * (34.0 / 42.0);
   const double bgH = cfg.height;
   const double bgRadius = theme.radiusLg * scale;
-  const double padOut = 16.0 * scale;
   const double zeroDots[3]{0, 0, 0};
 
   ui.column({.width = ltk::SizeSpec::Fill(),
@@ -1897,16 +1901,14 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                             .justify = ltk::Justify::Center},
                            [&]() {
                              ui.canvas(
-                                 appsW + padOut * 2.0, bgH + padOut * 2.0,
+                                 appsW, bgH,
                                  [tPtr, squircle, scale, tileSize,
                                   squircleRadius, squircleIconSize,
-                                  normalIconSize, mono, zeroDots, padOut, appsW,
-                                  bgH](ltk::Painter &p, ltk::Rect cr) {
-                                   ltk::Rect r{cr.x + padOut, cr.y + padOut,
-                                               appsW, bgH};
+                                  normalIconSize, mono, zeroDots](
+                                     ltk::Painter &p, ltk::Rect cr) {
                                    ProgressInfo none{};
                                    drawDockTileVisual(
-                                       p, r, *tPtr, squircle, scale, tileSize,
+                                       p, cr, *tPtr, squircle, scale, tileSize,
                                        squircleRadius, squircleIconSize,
                                        normalIconSize, true, false, false,
                                        false, false, mono, none, 0.0, 0.0, 1.0,
@@ -1991,16 +1993,14 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                               .justify = ltk::Justify::Center},
                              [&]() {
                                ui.canvas(
-                                   slotW + padOut * 2.0, bgH + padOut * 2.0,
+                                   slotW, bgH,
                                    [tPtr, it, isHov, ic, bd, dws,
                                     das, squircle, scale, tileSize,
                                     squircleRadius, squircleIconSize,
-                                    normalIconSize, mono, padOut, slotW,
-                                    bgH](ltk::Painter &p, ltk::Rect cr) {
-                                     ltk::Rect r{cr.x + padOut, cr.y + padOut,
-                                                 slotW, bgH};
+                                    normalIconSize, mono](ltk::Painter &p,
+                                                          ltk::Rect cr) {
                                      drawDockTileVisual(
-                                         p, r, *tPtr, squircle, scale, tileSize,
+                                         p, cr, *tPtr, squircle, scale, tileSize,
                                          squircleRadius, squircleIconSize,
                                          normalIconSize, false, it.isFolder,
                                          false, isHov, it.windowCount > 0, mono,
@@ -2166,15 +2166,29 @@ void DockWindow::handlePointerLeave() {
   searchHovered_ = false;
   hoveredKey_.clear();
   hoveredDockIndex_ = -999;
-  setDesiredCursor(ltk::wayland::CursorKind::Default);
   uint64_t now = lcore::steadyNowMs();
+  if (!isDraggingApp_ && !isResizingDock_) {
+    pointerDown_ = false;
+    pressedButton_ = 0;
+    pressedKey_.clear();
+    pinPressed_ = false;
+    searchPressed_ = false;
+    restoreSquishedIcons(now);
+    for (auto &kv : animStates_) {
+      if (kv.second.rippleOpacity.value() > 0.01)
+        fadeRipple(kv.second, now);
+    }
+    setDesiredCursor(ltk::wayland::CursorKind::Default);
+  }
   updateTooltipState(now);
   if (!isDraggingApp_ && !isResizingDock_ && !previewPopup_.containsPointer())
     previewPopup_.scheduleHide(now);
   dockHost_.requestRedraw();
 }
 
-void DockWindow::handlePointerMotion(double x, double y) {
+void DockWindow::handlePointerMotion(double x, double y,
+                                     std::vector<LayoutSlot> *outSlots,
+                                     Rect *outBgRect) {
   pointerX_ = x;
   pointerY_ = y;
   uint64_t now = lcore::steadyNowMs();
@@ -2183,8 +2197,16 @@ void DockWindow::handlePointerMotion(double x, double y) {
     double distFromBottom = dockSurface_.height() - y;
     double delta = distFromBottom - resizeStartDistFromBottom_;
     dragDockHeight_ = std::clamp(resizeStartDockHeight_ + delta, 42.0, 96.0);
-    updateTooltipState(now);
-    updateInputRegionAndExclusiveZone();
+    std::vector<LayoutSlot> slots;
+    double bgX, bgW, bgY, bgH, appsX, appsW;
+    computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+    Rect bgRect{bgX, bgY, bgW, bgH};
+    updateTooltipState(now, &slots);
+    updateInputRegionAndExclusiveZone(&bgRect);
+    if (outSlots)
+      *outSlots = std::move(slots);
+    if (outBgRect)
+      *outBgRect = bgRect;
     dockHost_.requestRedraw();
     return;
   }
@@ -2192,11 +2214,13 @@ void DockWindow::handlePointerMotion(double x, double y) {
   std::vector<LayoutSlot> slots;
   double bgX, bgW, bgY, bgH, appsX, appsW;
   computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+  Rect bgRect{bgX, bgY, bgW, bgH};
 
   if (pointerDown_ && pressedButton_ == ltk::kMouseLeft &&
       pressedKey_.rfind("app:", 0) == 0) {
     double dx = x - pressStartX_;
     double dy = y - pressStartY_;
+    bool dragJustStarted = false;
     if (!isDraggingApp_ && std::hypot(dx, dy) > 6.0) {
       for (const auto &s : slots) {
         if (s.kind == LayoutSlot::Kind::AppEntry &&
@@ -2206,17 +2230,19 @@ void DockWindow::handlePointerMotion(double x, double y) {
           dragPoofActive_ = false;
           snapCommitPending_ = false;
           dragOutsideDock_ = false;
+          dragOutsideIsApps_ = false;
+          dragOutsideCanRemove_ = false;
           draggingAppId_ = s.entry.appId;
+          dragOutsideIconName_ = resolveIconForEntry(s.entry);
           dragSourceIndex_ = s.dockEntryIndex;
           dragTargetIndex_ = s.dockEntryIndex;
           dragStartIconCenterX_ = s.baseX + s.rect.w * 0.5;
           dragStartIconCenterY_ = bgY + bgH * 0.5;
           dragVisualDx_ = dx;
           dragVisualDy_ = dy;
-          cachedSurfBottomOffset_ =
-              hypr_.layerBottomOffset(outputName_, "logical-dock");
+          dragJustStarted = true;
           previewPopup_.hideImmediate();
-          updateTooltipState(now);
+          updateTooltipState(now, &slots);
           auto &st = animForKey(s.entry.appId, s.dockEntryIndex, now);
           fadeRipple(st, now);
           st.iconY.setImmediate(0.0);
@@ -2248,13 +2274,8 @@ void DockWindow::handlePointerMotion(double x, double y) {
       dragOverlayY_ = dockOriginScreenY + dragStartIconCenterY_ + dy;
       dragOutsideIsApps_ = false;
       dragOutsideCanRemove_ = outside && taskbar_.isPinned(draggingAppId_);
-      if (dragOutsideIconName_.empty()) {
-        TaskbarAppEntry tmp;
-        tmp.appId = draggingAppId_;
-        dragOutsideIconName_ = resolveIconForEntry(tmp);
-      }
       dragFloatingActive_ = true;
-      updateDragOverlaySurface();
+      updateDragOverlaySurface(dragJustStarted);
 
       int prevTarget = dragTargetIndex_;
       if (!outside) {
@@ -2283,6 +2304,10 @@ void DockWindow::handlePointerMotion(double x, double y) {
       }
       if (prevTarget != dragTargetIndex_ || prevOutside != dragOutsideDock_)
         onModelUpdated(now);
+      if (outSlots)
+        *outSlots = std::move(slots);
+      if (outBgRect)
+        *outBgRect = bgRect;
       dockHost_.requestRedraw();
       return;
     }
@@ -2334,31 +2359,42 @@ void DockWindow::handlePointerMotion(double x, double y) {
   hoveredDockIndex_ = nextHovIdx;
 
   if (changed)
-    updateTooltipState(now);
+    updateTooltipState(now, &slots);
 
   if (hovSlot && hovSlot->kind == LayoutSlot::Kind::AppEntry &&
       !hovSlot->entry.toplevels.empty() && !dndHoveringDock_ &&
       !contextMenu_.isShowing() && !folderPopup_.isShowing() &&
       !externalFolderDragActive_) {
-    double anchorY = popupAnchorYFromBottom(changed);
-    previewPopup_.scheduleShow(wlOutput(), slotScreenCenterX(*hovSlot), anchorY,
-                               hovSlot->entry, false, now);
+    if (changed || (!previewPopup_.isShowing() &&
+                    !previewPopup_.isPendingFor(hovSlot->entry.appId))) {
+      double anchorY = popupAnchorYFromBottom(false);
+      previewPopup_.scheduleShow(wlOutput(), slotScreenCenterX(*hovSlot),
+                                 anchorY, hovSlot->entry, false, now);
+    }
   } else if (!previewPopup_.containsPointer()) {
     previewPopup_.scheduleHide(now);
   }
 
+  if (outSlots)
+    *outSlots = std::move(slots);
+  if (outBgRect)
+    *outBgRect = bgRect;
   if (changed)
     dockHost_.requestRedraw();
 }
 
 void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
                                      double y) {
-  handlePointerMotion(x, y);
+  std::vector<LayoutSlot> slots;
+  Rect bgRect;
+  handlePointerMotion(x, y, &slots, &bgRect);
   uint64_t now = lcore::steadyNowMs();
 
-  std::vector<LayoutSlot> slots;
-  double bgX, bgW, bgY, bgH, appsX, appsW;
-  computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+  if (slots.empty()) {
+    double bgX, bgW, bgY, bgH, appsX, appsW;
+    computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
+    bgRect = {bgX, bgY, bgW, bgH};
+  }
 
   const LayoutSlot *hit = nullptr;
   for (const auto &s : slots) {
@@ -2369,6 +2405,8 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
   }
 
   if (pressed) {
+    if (isDraggingApp_ || isResizingDock_)
+      return;
     pointerDown_ = true;
     pressedButton_ = button;
     pressStartX_ = x;
@@ -2390,6 +2428,7 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
       resizeStartDockHeight_ = effectiveDockHeight();
       dragDockHeight_ = resizeStartDockHeight_;
       pressedKey_ = "__sep__";
+      setDesiredCursor(ltk::wayland::CursorKind::ResizeNS);
       dockHost_.requestRedraw();
       return;
     }
@@ -2417,7 +2456,13 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
     return;
   }
 
+  if (!pointerDown_ || button != pressedButton_)
+    return;
+
+  const std::string releasedPressedKey = pressedKey_;
   pointerDown_ = false;
+  pressedButton_ = 0;
+  pressedKey_.clear();
   pinPressed_ = false;
   searchPressed_ = false;
 
@@ -2428,9 +2473,16 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
     effectiveHeightAnim_.setImmediate(rounded);
     cfg_.mutableConfig().height = rounded;
     cfg_.scheduleSave(now);
-    updateTooltipState(now);
+    refreshCachedBottomOffset();
+    updateTooltipState(now, &slots);
     syncSurfaceSize();
     updateInputRegionAndExclusiveZone();
+    if (sepHovered_)
+      setDesiredCursor(ltk::wayland::CursorKind::ResizeNS);
+    else if (pinHovered_ || searchHovered_ || !hoveredKey_.empty())
+      setDesiredCursor(ltk::wayland::CursorKind::Pointer);
+    else
+      setDesiredCursor(ltk::wayland::CursorKind::Default);
     dockHost_.requestRedraw();
     return;
   }
@@ -2447,7 +2499,6 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
       poofOpacity_.animateFromTo(0.92, 0.0, 150.0, EasingType::InQuad, now);
       taskbar_.unpinApp(removeId, now);
       draggingAppId_.clear();
-      dragOutsideIconName_.clear();
       dragSourceIndex_ = -1;
       dragTargetIndex_ = -1;
       dragOutsideDock_ = false;
@@ -2476,8 +2527,6 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
     dragFloatingActive_ = true;
     dragSnapActive_ = true;
 
-    cachedSurfBottomOffset_ =
-        hypr_.layerBottomOffset(outputName_, "logical-dock");
     int scrW =
         (output_ && output_->width > 0) ? output_->width : dockSurface_.width();
     int scrH = (output_ && output_->height > 0) ? output_->height : 1080;
@@ -2486,7 +2535,8 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
         scrH - cachedSurfBottomOffset_ - dockSurface_.height();
 
     std::vector<LayoutSlot> targetSlots;
-    double tBgX = 0, tBgW = 0, tBgY = bgY, tBgH = bgH, tAppsX = 0, tAppsW = 0;
+    double tBgX = 0, tBgW = 0, tBgY = bgRect.y, tBgH = bgRect.h, tAppsX = 0,
+           tAppsW = 0;
     computeSlots(targetSlots, tBgX, tBgW, tBgY, tBgH, tAppsX, tAppsW, true);
     double slotCenterX = dragStartIconCenterX_;
     for (const auto &s : targetSlots) {
@@ -2514,20 +2564,24 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
   }
 
   if (!hit) {
+    restoreSquishedIcons(now);
     dockHost_.requestRedraw();
     return;
   }
 
   if (hit->kind == LayoutSlot::Kind::Pin && button == ltk::kMouseLeft &&
-      pressedKey_ == "__pin__") {
+      releasedPressedKey == "__pin__") {
     pinned_ = !pinned_;
-    updateInputRegionAndExclusiveZone();
+    restoreSquishedIcons(now);
+    updateInputRegionAndExclusiveZone(&bgRect);
     dockHost_.requestRedraw();
     return;
   }
-  if (hit->kind == LayoutSlot::Kind::Search) {
+  if (hit->kind == LayoutSlot::Kind::Search &&
+      releasedPressedKey == "__search__") {
+    restoreSquishedIcons(now);
     if (button == ltk::kMouseRight) {
-      openContextMenuForSlot(*hit, now);
+      openContextMenuForSlot(*hit, bgRect.y, now);
     } else if (button == ltk::kMouseLeft) {
       folderPopup_.close(now);
       DesktopEntries::execDetached(
@@ -2541,15 +2595,23 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
        hit->entry.appId != "SEPARATOR")) {
     bool isApps = (hit->kind == LayoutSlot::Kind::Apps);
     std::string key = isApps ? "__apps__" : hit->entry.appId;
+    std::string expectedKey = isApps ? "__apps__" : ("app:" + hit->entry.appId);
+    if (releasedPressedKey != expectedKey) {
+      restoreSquishedIcons(now);
+      dockHost_.requestRedraw();
+      return;
+    }
     auto &st = animForKey(key, hit->dockEntryIndex, now);
 
     if (button == ltk::kMouseRight) {
       st.iconY.setImmediate(0.0);
       st.iconScale.setImmediate(1.0);
-      openContextMenuForSlot(*hit, now);
+      restoreSquishedIcons(now, key);
+      openContextMenuForSlot(*hit, bgRect.y, now);
       return;
     }
     if (button == ltk::kMouseMiddle) {
+      restoreSquishedIcons(now, key);
       bool running = !hit->entry.toplevels.empty();
       triggerButtonAnim(st, running, now);
       if (isApps) {
@@ -2565,30 +2627,27 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
       return;
     }
     if (button == ltk::kMouseLeft) {
+      restoreSquishedIcons(now, key);
       bool running = !hit->entry.toplevels.empty() ||
                      (folderPopup_.activeAppId() == hit->entry.appId);
       triggerButtonAnim(st, running, now);
-      triggerAppClick(hit->entry, st, now);
+      triggerAppClick(*hit, bgRect.y, st, now);
+      return;
     }
   }
+
+  restoreSquishedIcons(now);
+  dockHost_.requestRedraw();
 }
 
-void DockWindow::triggerAppClick(const TaskbarAppEntry &entry,
+void DockWindow::triggerAppClick(const LayoutSlot &slot, double bgY,
                                  ButtonAnimState &anim, uint64_t nowMs) {
+  const auto &entry = slot.entry;
   if (TaskbarApps::isFolder(entry.appId)) {
-    std::vector<LayoutSlot> slots;
-    double bgX, bgW, bgY, bgH, appsX, appsW;
-    computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
-    for (const auto &s : slots) {
-      if (s.kind == LayoutSlot::Kind::AppEntry &&
-          s.entry.appId == entry.appId) {
-        folderPopup_.openForFolder(
-            dockSurface_.zwlrLayerSurface(),
-            static_cast<int>(std::round(s.rect.x + s.rect.w * 0.5)),
-            static_cast<int>(std::round(bgY)), entry.appId, nowMs);
-        break;
-      }
-    }
+    folderPopup_.openForFolder(
+        dockSurface_.zwlrLayerSurface(),
+        static_cast<int>(std::round(slot.rect.x + slot.rect.w * 0.5)),
+        static_cast<int>(std::round(bgY)), entry.appId, nowMs);
     return;
   }
 
@@ -2607,18 +2666,9 @@ void DockWindow::triggerAppClick(const TaskbarAppEntry &entry,
   }
   if (entry.toplevels.size() > 1) {
     if (!previewPopup_.isShowing() || previewPopup_.appId() != entry.appId) {
-      std::vector<LayoutSlot> slots;
-      double bgX, bgW, bgY, bgH, appsX, appsW;
-      computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
-      for (const auto &s : slots) {
-        if (s.kind == LayoutSlot::Kind::AppEntry &&
-            s.entry.appId == entry.appId) {
-          double anchorY = popupAnchorYFromBottom(true);
-          previewPopup_.scheduleShow(wlOutput(), slotScreenCenterX(s), anchorY,
-                                     entry, true, nowMs);
-          break;
-        }
-      }
+      double anchorY = popupAnchorYFromBottom(false);
+      previewPopup_.scheduleShow(wlOutput(), slotScreenCenterX(slot), anchorY,
+                                 entry, true, nowMs);
     } else {
       anim.lastFocused =
           (anim.lastFocused + 1) % static_cast<int>(entry.toplevels.size());
@@ -2636,6 +2686,12 @@ void DockWindow::triggerAppClick(const TaskbarAppEntry &entry,
 
 void DockWindow::triggerButtonAnim(ButtonAnimState &anim, bool isRunning,
                                    uint64_t nowMs) {
+  if (ltk::snapAnimations()) {
+    anim.iconY.setImmediate(0.0);
+    anim.iconScale.setImmediate(1.0);
+    anim.popPhase = 0;
+    return;
+  }
   if (isRunning) {
     anim.iconY.animateTo(-2.0, 90.0, EasingType::OutCubic, nowMs);
     anim.iconScale.animateTo(1.0, 90.0, EasingType::OutCubic, nowMs);
@@ -2659,13 +2715,10 @@ void DockWindow::fadeRipple(ButtonAnimState &anim, uint64_t nowMs) {
   anim.rippleOpacity.animateTo(0.0, 180.0, EasingType::OutQuad, nowMs);
 }
 
-void DockWindow::openContextMenuForSlot(const LayoutSlot &slot,
+void DockWindow::openContextMenuForSlot(const LayoutSlot &slot, double bgY,
                                         uint64_t nowMs) {
   previewPopup_.hideImmediate();
   folderPopup_.close(nowMs);
-  std::vector<LayoutSlot> slots;
-  double bgX, bgW, bgY, bgH, appsX, appsW;
-  computeSlots(slots, bgX, bgW, bgY, bgH, appsX, appsW);
   int ax = static_cast<int>(std::round(slot.rect.x + slot.rect.w * 0.5));
   int ay = static_cast<int>(std::round(bgY));
 

@@ -7,6 +7,7 @@
 
 #include <logical-toolkit/SurfaceHost.hpp>
 
+#include <climits>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -37,6 +38,9 @@ public:
 
   bool isVisible() const { return visible_ || host_.isPopupClosing(); }
   bool isShowing() const { return shouldShow_ && show_; }
+  bool isPendingFor(const std::string &appId) const {
+    return shouldShow_ && timerPending_ && entry_.appId == appId;
+  }
   bool containsPointer() const { return pointerInside_; }
   const std::string &appId() const { return entry_.appId; }
 
@@ -91,7 +95,12 @@ private:
   bool pointerInside_ = false;
   uint64_t timerDueMs_ = 0;
   bool timerPending_ = false;
-  int lastLeftMargin_ = 0;
+  int lastLeftMargin_ = INT_MIN;
+  int lastBottomMargin_ = INT_MIN;
+  int lastSurfW_ = 0;
+  int lastSurfH_ = 0;
+  double lastLayoutBgW_ = 0.0;
+  double lastLayoutBgH_ = 0.0;
 
   SpringValue animBgW_{0.0};
   SpringValue animBgH_{0.0};
