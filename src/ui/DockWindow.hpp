@@ -81,10 +81,6 @@ private:
     AnimValue iconScale{1.0};
     SpringValue progressWidth{0.0};
     ProgressInfo lastProgress{};
-    AnimValue rippleRadius{0.0};
-    AnimValue rippleOpacity{0.0};
-    double rippleCenterX = 0.0;
-    double rippleCenterY = 0.0;
     int popPhase = 0;
     int lastFocused = -1;
   };
@@ -140,9 +136,6 @@ private:
   void triggerAppClick(const LayoutSlot &slot, double bgY,
                        ButtonAnimState &anim, uint64_t nowMs);
   void triggerButtonAnim(ButtonAnimState &anim, bool isRunning, uint64_t nowMs);
-  void triggerRipple(ButtonAnimState &anim, double localX, double localY,
-                     uint64_t nowMs);
-  void fadeRipple(ButtonAnimState &anim, uint64_t nowMs);
   void openContextMenuForSlot(const LayoutSlot &slot, double bgY,
                               uint64_t nowMs);
 

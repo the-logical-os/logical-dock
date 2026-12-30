@@ -26,8 +26,6 @@ void drawDockTileVisual(ltk::Painter &p, const ltk::Rect &r,
                         const ProgressInfo &pi, double progressVal,
                         double entranceY, double entranceOpacity,
                         double entranceScale, double iconY, double iconScale,
-                        double rippleRadius,
-                        double rippleOpacity, double rippleCX, double rippleCY,
                         double squircleDotSize, double squircleDotActive,
                         double folderBarWidth, const double dotWidths[3],
                         const double dotActives[3], uint64_t nowMs,
@@ -59,14 +57,6 @@ void drawDockTileVisual(ltk::Painter &p, const ltk::Rect &r,
   if (!squircle && (isHovered || isFolderOpen)) {
     p.fillRoundedRect(bgRect, bgR,
                       Color::transparentize(theme.onLayer0, 0.92));
-  }
-  if (!squircle && rippleOpacity > 0.005) {
-    p.save();
-    p.clipRoundedRect(bgRect, bgR);
-    Color rc = Color::transparentize(theme.onLayer0, 0.88);
-    p.fillCircle(bx + rippleCX, by + rippleCY, rippleRadius,
-                 rc.withAlpha(rc.a * rippleOpacity));
-    p.restore();
   }
 
   const double liftY =
@@ -100,12 +90,6 @@ void drawDockTileVisual(ltk::Painter &p, const ltk::Rect &r,
     p.fillRect(tileRect, Color::transparentize(theme.onLayer0, 0.90));
     if (isHovered) {
       p.fillRect(tileRect, Color::transparentize(theme.onLayer0, 0.92));
-    }
-    if (rippleOpacity > 0.005) {
-      Color rc = Color::transparentize(theme.onLayer0, 0.88);
-      p.fillCircle(tileX + (rippleCX - (bw - tileW) * 0.5),
-                   tileY + (rippleCY - (bh - tileH) * 0.5), rippleRadius,
-                   rc.withAlpha(rc.a * rippleOpacity));
     }
     p.restore();
 
@@ -1087,8 +1071,6 @@ void DockWindow::tick(uint64_t nowMs) {
     anim |= st.iconY.update(nowF);
     anim |= st.iconScale.update(nowF);
     anim |= st.progressWidth.update(nowF);
-    anim |= st.rippleRadius.update(nowF);
-    anim |= st.rippleOpacity.update(nowF);
 
     if (st.popPhase == 1 && !st.iconY.running() && !st.iconScale.running()) {
       bool running =
@@ -1115,8 +1097,6 @@ void DockWindow::tick(uint64_t nowMs) {
     anim |= st.entranceScale.update(nowF);
     anim |= st.iconY.update(nowF);
     anim |= st.iconScale.update(nowF);
-    anim |= st.rippleRadius.update(nowF);
-    anim |= st.rippleOpacity.update(nowF);
     if (st.popPhase == 1 && !st.iconScale.running()) {
       st.iconScale.animateTo(0.94, 115.0, EasingType::InOutQuad, nowF);
       st.popPhase = 2;
@@ -1158,8 +1138,7 @@ uint64_t DockWindow::nextWakeupMs(uint64_t nowMs) const {
       if (st.entranceY.running() || st.entranceOpacity.running() ||
           st.entranceScale.running() || st.shiftX.running() ||
           st.iconY.running() || st.iconScale.running() ||
-          st.progressWidth.running() || st.rippleRadius.running() ||
-          st.rippleOpacity.running() || st.popPhase != 0) {
+          st.progressWidth.running() || st.popPhase != 0) {
         dockAnimRunning = true;
         break;
       }
@@ -1437,11 +1416,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                         aEo = appsSt.entranceOpacity.value(),
                                         aEs = appsSt.entranceScale.value(),
                                         aIy = appsSt.iconY.value(),
-                                        aIs = appsSt.iconScale.value(),
-                                        aRr = appsSt.rippleRadius.value(),
-                                        aRo = appsSt.rippleOpacity.value(),
-                                        aRcx = appsSt.rippleCenterX,
-                                        aRcy = appsSt.rippleCenterY](
+                                        aIs = appsSt.iconScale.value()](
                                            ltk::Painter &p, ltk::Rect cr) {
                                          const double zDots[3]{0.0, 0.0, 0.0};
                                          ProgressInfo none{};
@@ -1452,7 +1427,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                              true, false, false, appsHov, false,
                                              monoIcons, none, 0.0, aEy, aEo,
                                              aEs, aIy, aIs,
-                                             aRr, aRo, aRcx, aRcy, 4.0, 0.0,
+                                             4.0, 0.0,
                                              0.0, zDots, zDots, now, {}, {});
                                        },
                                        "apps_btn");
@@ -1746,10 +1721,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                                es = st.entranceScale.value(),
                                                iy = st.iconY.value(),
                                                is = st.iconScale.value(),
-                                               rr = st.rippleRadius.value(),
-                                               ro = st.rippleOpacity.value(),
-                                               rcx = st.rippleCenterX,
-                                               rcy = st.rippleCenterY, sds, sda,
+                                               sds, sda,
                                                fbw](ltk::Painter &p,
                                                     ltk::Rect cr) {
                                                 drawDockTileVisual(
@@ -1760,7 +1732,7 @@ void DockWindow::buildDockUi(ltk::UiContext &ui) {
                                                     normalIconSize, false,
                                                     isFolder, isFolderOpen,
                                                     isHov, hasWin, mono, pi, pv,
-                                                    ey, eo, es, iy, is, rr, ro, rcx, rcy,
+                                                    ey, eo, es, iy, is,
                                                     sds, sda, fbw, dws, das,
                                                     now, iconImg, bdImg);
                                               },
@@ -1901,8 +1873,8 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                                        squircleRadius, squircleIconSize,
                                        normalIconSize, true, false, false,
                                        false, false, mono, none, 0.0, 0.0, 1.0,
-                                       1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
-                                       0.0, 4.0, 0.0, zeroDots, zeroDots,
+                                       1.0, 0.0, 1.0,
+                                       4.0, 0.0, 0.0, zeroDots, zeroDots,
                                        0, {}, {});
                                  },
                                  "snap_apps");
@@ -1995,7 +1967,7 @@ void DockWindow::buildSnapshotDock(ltk::UiContext &ui, const DockConfig &cfg,
                                          false, isHov, it.windowCount > 0, mono,
                                          it.progress, it.progress.progress, 0.0,
                                          1.0, 1.0, 0.0, 1.0,
-                                         0.0, 0.0, 0.0, 0.0, it.active ? 5.0 : 4.0,
+                                         it.active ? 5.0 : 4.0,
                                          it.active ? 1.0 : 0.0, 0.0, dws, das,
                                          200, ic, bd);
                                    },
@@ -2162,10 +2134,6 @@ void DockWindow::handlePointerLeave() {
     pinPressed_ = false;
     searchPressed_ = false;
     restoreSquishedIcons(now);
-    for (auto &kv : animStates_) {
-      if (kv.second.rippleOpacity.value() > 0.01)
-        fadeRipple(kv.second, now);
-    }
     setDesiredCursor(ltk::wayland::CursorKind::Default);
   }
   updateTooltipState(now);
@@ -2232,7 +2200,6 @@ void DockWindow::handlePointerMotion(double x, double y,
           previewPopup_.hideImmediate();
           updateTooltipState(now, &slots);
           auto &st = animForKey(s.entry.appId, s.dockEntryIndex, now);
-          fadeRipple(st, now);
           st.iconY.setImmediate(0.0);
           st.iconScale.setImmediate(1.0);
           setDesiredCursor(ltk::wayland::CursorKind::Grabbing);
@@ -2432,7 +2399,6 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
       std::string key = isApps ? "__apps__" : hit->entry.appId;
       pressedKey_ = isApps ? "__apps__" : ("app:" + hit->entry.appId);
       auto &st = animForKey(key, hit->dockEntryIndex, now);
-      triggerRipple(st, x - hit->rect.x, y - hit->rect.y, now);
       if (button == ltk::kMouseLeft) {
         st.iconY.animateTo(0.0, 65.0, EasingType::OutQuad, now);
         st.iconScale.animateTo(0.82, 65.0, EasingType::OutQuad, now);
@@ -2544,10 +2510,6 @@ void DockWindow::handlePointerButton(uint32_t button, bool pressed, double x,
   }
 
   dragOutsideIconName_.clear();
-  for (auto &kv : animStates_) {
-    if (kv.second.rippleOpacity.value() > 0.01)
-      fadeRipple(kv.second, now);
-  }
 
   if (!hit) {
     restoreSquishedIcons(now);
@@ -2683,19 +2645,6 @@ void DockWindow::triggerButtonAnim(ButtonAnimState &anim, bool isRunning,
     anim.iconScale.animateTo(1.0, 70.0, EasingType::OutCubic, nowMs);
   }
   anim.popPhase = 1;
-}
-
-void DockWindow::triggerRipple(ButtonAnimState &anim, double localX,
-                               double localY, uint64_t nowMs) {
-  anim.rippleCenterX = localX;
-  anim.rippleCenterY = localY;
-  anim.rippleRadius.animateFromTo(0.0, 46.0 * dockScale(), 260.0,
-                                  EasingType::OutCubic, nowMs);
-  anim.rippleOpacity.setImmediate(0.22);
-}
-
-void DockWindow::fadeRipple(ButtonAnimState &anim, uint64_t nowMs) {
-  anim.rippleOpacity.animateTo(0.0, 180.0, EasingType::OutQuad, nowMs);
 }
 
 void DockWindow::openContextMenuForSlot(const LayoutSlot &slot, double bgY,
