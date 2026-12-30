@@ -1,7 +1,7 @@
 Name:           logical-dock
-Version:        3.1.2
+Version:        3.1.3
 # ALWAYS change this index after rebuilding
-Release:        2%{?dist}
+Release:        1%{?dist}
 Summary:        Standalone dock panel with folder stacks and search widget for Logical OS
 
 License:        GPL-3.0-or-later
