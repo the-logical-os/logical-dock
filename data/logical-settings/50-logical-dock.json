@@ -3,12 +3,12 @@
   "name": "Logical Dock",
   "config": "dock",
   "priority": 50,
-  "primaryPage": "interface",
+  "primaryPage": "dock",
   "primarySection": "logical-dock.behavior",
   "sections": [
     {
       "id": "logical-dock.behavior",
-      "page": "interface",
+      "page": "dock",
       "title": "Dock Behavior",
       "icon": "call_to_action",
       "priority": 10,
@@ -79,7 +79,7 @@
     },
     {
       "id": "logical-dock.appearance",
-      "page": "interface",
+      "page": "dock",
       "title": "Dock Appearance & Search",
       "icon": "palette",
       "priority": 15,
