@@ -5,6 +5,16 @@
   "priority": 50,
   "primaryPage": "dock",
   "primarySection": "logical-dock.behavior",
+  "pages": [
+    {
+      "id": "dock",
+      "title": "Dock",
+      "icon": "call_to_action",
+      "priority": 48,
+      "group": "modules",
+      "hideIfEmpty": true
+    }
+  ],
   "sections": [
     {
       "id": "logical-dock.behavior",
@@ -84,6 +94,13 @@
       "icon": "palette",
       "priority": 15,
       "config": "dock",
+      "mirrorTo": [
+        {
+          "id": "appearance.dock.appearance",
+          "page": "appearance",
+          "priority": 38
+        }
+      ],
       "items": [
         {
           "type": "row",
