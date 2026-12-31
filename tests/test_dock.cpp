@@ -253,6 +253,43 @@ void testHyprlandFullscreenModes() {
   CHECK(ldock::ui::DockWindow::computeRevealState(
       true, false, false, true, true, true, false, true, 69.0, 2.0, off));
   CHECK(off == 0.0);
+
+  // OVERLAY elevation/restoration with wlr-layer-shell version guard
+  {
+    bool elev = false;
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Top, true, false, elev, 2) ==
+          ltk::wayland::Layer::Overlay);
+    CHECK(elev);
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Top, false, true, elev, 2) ==
+          ltk::wayland::Layer::Overlay);
+    CHECK(elev);
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Top, false, false, elev, 2) ==
+          ltk::wayland::Layer::Top);
+    CHECK(!elev);
+
+    elev = false;
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Top, true, false, elev, 1) ==
+          ltk::wayland::Layer::Top);
+    CHECK(!elev);
+
+    elev = false;
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Overlay, true, false, elev, 4) ==
+          ltk::wayland::Layer::Overlay);
+    CHECK(elev);
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Overlay, false, true, elev, 4) ==
+          ltk::wayland::Layer::Overlay);
+    CHECK(elev);
+    CHECK(ldock::ui::DockWindow::computeExternalLayer(
+              ltk::wayland::Layer::Overlay, false, false, elev, 4) ==
+          ltk::wayland::Layer::Overlay);
+    CHECK(!elev);
+  }
 }
 
 } // namespace

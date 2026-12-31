@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <unordered_set>
+#include <wayland-client.h>
 
 namespace fs = std::filesystem;
 
@@ -413,7 +414,10 @@ void DockWindow::createSurface() {
   computeDesiredSurfaceSize(targetDockSurfW_, targetDockSurfH_);
   ltk::wayland::LayerSurfaceConfig lcfg;
   lcfg.output = wlOutput();
-  lcfg.layer = ltk::wayland::Layer::Overlay;
+  baseLayer_ = ltk::wayland::Layer::Overlay;
+  externalLayerElevated_ = externalHidden_;
+  lcfg.layer = externalHidden_ ? ltk::wayland::Layer::Overlay : baseLayer_;
+  currentLayer_ = lcfg.layer;
   lcfg.anchor = ltk::wayland::Anchor::Bottom;
   lcfg.width = targetDockSurfW_;
   lcfg.height = targetDockSurfH_;
@@ -1132,6 +1136,7 @@ void DockWindow::tick(uint64_t nowMs) {
   }
   if (layoutAnim)
     updateInputRegionAndExclusiveZone();
+  syncExternalLayer(!anim);
   if (anim || (hasIndeterminateProgress_ && revealed))
     dockHost_.requestRedraw();
 }
@@ -1223,11 +1228,30 @@ void DockWindow::setPinned(bool pinned) {
 
 void DockWindow::togglePinned() { setPinned(!pinned_); }
 
+void DockWindow::syncExternalLayer(bool allowCommit) {
+  if (!dockSurface_.isCreated())
+    return;
+  zwlr_layer_surface_v1 *ls = dockSurface_.zwlrLayerSurface();
+  uint32_t ver =
+      ls ? wl_proxy_get_version(reinterpret_cast<wl_proxy *>(ls)) : 0u;
+  ltk::wayland::Layer desired = computeExternalLayer(
+      baseLayer_, externalHidden_, bottomMarginAnim_.running(),
+      externalLayerElevated_, ver);
+  if (desired != currentLayer_ && ver >= 2) {
+    dockSurface_.setLayer(desired);
+    currentLayer_ = desired;
+    if (allowCommit)
+      dockSurface_.commit();
+  }
+}
+
 void DockWindow::setExternalHidden(bool hidden, uint64_t nowMs) {
   if (externalHidden_ == hidden)
     return;
   externalHidden_ = hidden;
   if (hidden) {
+    externalLayerElevated_ = true;
+    syncExternalLayer(true);
     previewPopup_.hideImmediate();
     contextMenu_.hideImmediate();
     folderPopup_.hideImmediate();
@@ -1237,7 +1261,9 @@ void DockWindow::setExternalHidden(bool hidden, uint64_t nowMs) {
   }
   updateInputRegionAndExclusiveZone();
   tick(nowMs);
+  syncExternalLayer(true);
   dockHost_.requestRedraw();
+  wl_.flush();
 }
 
 void DockWindow::rebuildModelFromToplevels(uint64_t nowMs) {

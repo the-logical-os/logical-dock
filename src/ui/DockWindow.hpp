@@ -58,6 +58,22 @@ public:
                                  bool anyActiveToplevel, double activeH,
                                  double hoverRegionH,
                                  double &outTargetBottomOffset);
+  static ltk::wayland::Layer computeExternalLayer(
+      ltk::wayland::Layer baseLayer, bool externalHidden, bool slideAnimating,
+      bool &inOutElevated, uint32_t layerShellVersion = 2) {
+    if (layerShellVersion < 2) {
+      inOutElevated = false;
+      return baseLayer;
+    }
+    if (externalHidden) {
+      inOutElevated = true;
+      return ltk::wayland::Layer::Overlay;
+    }
+    if (inOutElevated && !slideAnimating) {
+      inOutElevated = false;
+    }
+    return inOutElevated ? ltk::wayland::Layer::Overlay : baseLayer;
+  }
 
   std::function<void()> onRequestModelRebuild;
 
@@ -130,6 +146,7 @@ private:
   void updateDragOverlaySurface(bool forceRedraw = false);
   void updateInputRegionAndExclusiveZone(
       const Rect *precomputedBgRect = nullptr);
+  void syncExternalLayer(bool allowCommit = true);
 
   void handlePointerLeave();
   void handlePointerMotion(double x, double y,
@@ -180,6 +197,9 @@ private:
 
   bool pinned_ = false;
   bool externalHidden_ = false;
+  ltk::wayland::Layer baseLayer_ = ltk::wayland::Layer::Overlay;
+  ltk::wayland::Layer currentLayer_ = ltk::wayland::Layer::Overlay;
+  bool externalLayerElevated_ = false;
   bool dockHovered_ = false;
   bool isResizingDock_ = false;
   ltk::wayland::CursorKind desiredCursor_ = ltk::wayland::CursorKind::Default;
