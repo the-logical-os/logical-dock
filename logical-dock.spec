@@ -1,5 +1,5 @@
 Name:           logical-dock
-Version:        3.1.4
+Version:        3.1.5
 # ALWAYS change this index after rebuilding
 Release:        1%{?dist}
 Summary:        Standalone dock panel with folder stacks and search widget for Logical OS
