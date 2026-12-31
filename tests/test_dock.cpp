@@ -237,6 +237,22 @@ void testHyprlandFullscreenModes() {
   mon.activeWorkspaceId = 1;
   hypr.setSnapshotState({mon}, cls);
   CHECK(!hypr.monitorHasFullscreen("DP-1")); // Back to maximized
+
+  // External hide overrides pinned, hovered, and fullscreen orthogonally
+  double off = 0.0;
+  CHECK(!ldock::ui::DockWindow::computeRevealState(
+      true, true, true, false, true, true, true, false, 69.0, 2.0, off));
+  CHECK(off > 69.0);
+  // Restoring externalHidden returns exact prior visibility state
+  CHECK(ldock::ui::DockWindow::computeRevealState(
+      true, false, true, false, true, false, false, true, 69.0, 2.0, off));
+  CHECK(off == 0.0);
+  CHECK(!ldock::ui::DockWindow::computeRevealState(
+      true, false, true, true, true, false, false, true, 69.0, 2.0, off));
+  CHECK(std::abs(off - 67.0) < 1e-6);
+  CHECK(ldock::ui::DockWindow::computeRevealState(
+      true, false, false, true, true, true, false, true, 69.0, 2.0, off));
+  CHECK(off == 0.0);
 }
 
 } // namespace

@@ -49,6 +49,15 @@ public:
   void requestRedraw();
   void setPinned(bool pinned);
   void togglePinned();
+  void setExternalHidden(bool hidden, uint64_t nowMs);
+  bool externalHidden() const { return externalHidden_; }
+
+  static bool computeRevealState(bool enabled, bool externalHidden, bool pinned,
+                                 bool hideForFullscreen, bool hoverToReveal,
+                                 bool hovered, bool interactionActive,
+                                 bool anyActiveToplevel, double activeH,
+                                 double hoverRegionH,
+                                 double &outTargetBottomOffset);
 
   std::function<void()> onRequestModelRebuild;
 
@@ -170,6 +179,7 @@ private:
   FolderPopup folderPopup_;
 
   bool pinned_ = false;
+  bool externalHidden_ = false;
   bool dockHovered_ = false;
   bool isResizingDock_ = false;
   ltk::wayland::CursorKind desiredCursor_ = ltk::wayland::CursorKind::Default;

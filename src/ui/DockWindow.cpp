@@ -443,18 +443,35 @@ double DockWindow::popupAnchorYFromBottom(bool refreshOffset) {
          DockMetrics::kHyprlandGapsOut;
 }
 
+bool DockWindow::computeRevealState(bool enabled, bool externalHidden,
+                                    bool pinned, bool hideForFullscreen,
+                                    bool hoverToReveal, bool hovered,
+                                    bool interactionActive,
+                                    bool anyActiveToplevel, double activeH,
+                                    double hoverRegionH,
+                                    double &outTargetBottomOffset) {
+  if (!enabled || externalHidden) {
+    outTargetBottomOffset = activeH + 1.0;
+    return false;
+  }
+  bool allowHover = hoverToReveal || hideForFullscreen;
+  bool hoverReveal = allowHover && hovered;
+  bool reveal = hideForFullscreen
+                    ? (hoverReveal || interactionActive)
+                    : (pinned || hoverReveal || interactionActive ||
+                       !anyActiveToplevel);
+  outTargetBottomOffset =
+      reveal ? 0.0
+             : (allowHover ? (activeH - hoverRegionH) : (activeH + 1.0));
+  return reveal;
+}
+
 bool DockWindow::computeRevealTarget(double &outTargetBottomOffset) const {
   const auto &cfg = cfg_.config();
   double activeH =
       effectiveDockHeight() + kDockElevation + DockMetrics::kHyprlandGapsOut;
-  if (!cfg.enable) {
-    outTargetBottomOffset = activeH + 1.0;
-    return false;
-  }
   bool fs = hypr_.monitorHasFullscreen(outputName_);
   bool hideForFs = fs && cfg.hideWhenFullscreen;
-  bool allowHover = cfg.hoverToReveal || hideForFs;
-  bool hoverReveal = allowHover && (dockHovered_ || dndHoveringDock_);
   bool interactionReveal =
       previewPopup_.isVisible() || contextMenu_.isVisible() ||
       folderPopup_.isVisible() || externalFolderDragActive_ ||
@@ -467,15 +484,10 @@ bool DockWindow::computeRevealTarget(double &outTargetBottomOffset) const {
       break;
     }
   }
-  bool reveal = hideForFs ? (hoverReveal || interactionReveal)
-                          : (pinned_ || hoverReveal || interactionReveal ||
-                             !anyActiveToplevel);
-
-  outTargetBottomOffset =
-      reveal
-          ? 0.0
-          : (allowHover ? (activeH - cfg.hoverRegionHeight) : (activeH + 1.0));
-  return reveal;
+  return computeRevealState(cfg.enable, externalHidden_, pinned_, hideForFs,
+                            cfg.hoverToReveal, dockHovered_ || dndHoveringDock_,
+                            interactionReveal, anyActiveToplevel, activeH,
+                            cfg.hoverRegionHeight, outTargetBottomOffset);
 }
 
 bool DockWindow::isRevealedOnScreen() const {
@@ -897,6 +909,11 @@ void DockWindow::updateInputRegionAndExclusiveZone(
       dockSurface_.commit();
     return;
   }
+  if (externalHidden_) {
+    if (dockSurface_.clearInputRegion() && !dockSurface_.isDirty())
+      dockSurface_.commit();
+    return;
+  }
   int ez = pinned_ ? static_cast<int>(
                          std::round(cfg.height + DockMetrics::kHyprlandGapsOut))
                    : 0;
@@ -1205,6 +1222,23 @@ void DockWindow::setPinned(bool pinned) {
 }
 
 void DockWindow::togglePinned() { setPinned(!pinned_); }
+
+void DockWindow::setExternalHidden(bool hidden, uint64_t nowMs) {
+  if (externalHidden_ == hidden)
+    return;
+  externalHidden_ = hidden;
+  if (hidden) {
+    previewPopup_.hideImmediate();
+    contextMenu_.hideImmediate();
+    folderPopup_.hideImmediate();
+    tooltipSlotKey_.clear();
+    tooltipText_.clear();
+    tooltipProgress_.setImmediate(0.0);
+  }
+  updateInputRegionAndExclusiveZone();
+  tick(nowMs);
+  dockHost_.requestRedraw();
+}
 
 void DockWindow::rebuildModelFromToplevels(uint64_t nowMs) {
   if (onRequestModelRebuild) {

@@ -1,5 +1,6 @@
 #include "core/ConfigManager.hpp"
 #include "services/DesktopEntries.hpp"
+#include "services/DockDbusService.hpp"
 #include "services/HyprlandClient.hpp"
 #include "services/IconTheme.hpp"
 #include "services/ProgressTracker.hpp"
@@ -113,6 +114,8 @@ int main(int argc, char **argv) {
   ldock::ProgressTracker progress;
   progress.start();
 
+  ldock::DockDbusService dbusService;
+
   ltk::wayland::AppLoop app;
   if (!app.init(/*requireLayerShell=*/true)) {
     std::cerr << "Failed to initialize Wayland client\n";
@@ -160,6 +163,13 @@ int main(int argc, char **argv) {
   };
 
   std::vector<std::unique_ptr<ldock::ui::DockWindow>> docks;
+
+  dbusService.onExternalHiddenChanged = [&](bool hidden) {
+    uint64_t now = lcore::steadyNowMs();
+    for (auto &d : docks)
+      d->setExternalHidden(hidden, now);
+  };
+  dbusService.start();
 
   auto rebuildAll = [&]() {
     syncToplevelCache();
@@ -345,6 +355,7 @@ int main(int argc, char **argv) {
   int rc = app.run();
 
   docks.clear();
+  dbusService.stop();
   ipc.stop();
   progress.stop();
   toplevelMgr.shutdown();

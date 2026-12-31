@@ -28,6 +28,7 @@ add_library(logical_dock_core STATIC
     src/services/HyprlandClient.cpp
     src/services/TaskbarApps.cpp
     src/services/ProgressTracker.cpp
+    src/services/DockDbusService.cpp
     src/ui/ContextMenu.cpp
     src/ui/PreviewPopup.cpp
     src/ui/FolderPopup.cpp
