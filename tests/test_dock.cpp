@@ -1,5 +1,6 @@
 #include "core/ConfigManager.hpp"
 #include "core/UriUtils.hpp"
+#include "services/HyprlandClient.hpp"
 #include "services/IconTheme.hpp"
 #include "services/ProgressTracker.hpp"
 #include "services/TaskbarApps.hpp"
@@ -185,10 +186,64 @@ void testThemeAndSnapshots() {
   }
 }
 
+void testHyprlandFullscreenModes() {
+  CHECK(!ldock::HyprlandClient::isTrueFullscreenMode(0));
+  CHECK(!ldock::HyprlandClient::isTrueFullscreenMode(1));
+  CHECK(ldock::HyprlandClient::isTrueFullscreenMode(2));
+  CHECK(ldock::HyprlandClient::isTrueFullscreenMode(3));
+
+  CHECK(ldock::HyprlandClient::shouldRefreshForEvent("fullscreen"));
+  CHECK(ldock::HyprlandClient::shouldRefreshForEvent("activewindow"));
+  CHECK(ldock::HyprlandClient::shouldRefreshForEvent("activewindowv2"));
+  CHECK(ldock::HyprlandClient::shouldRefreshForEvent("workspace"));
+  CHECK(ldock::HyprlandClient::shouldRefreshForEvent("workspacev2"));
+  CHECK(ldock::HyprlandClient::shouldRefreshForEvent("activespecial"));
+  CHECK(!ldock::HyprlandClient::shouldRefreshForEvent("windowtitle"));
+  CHECK(!ldock::HyprlandClient::shouldRefreshForEvent("openlayer"));
+  CHECK(!ldock::HyprlandClient::shouldRefreshForEvent("closelayer"));
+
+  ldock::HyprlandClient hypr;
+  ldock::HyprMonitorInfo mon;
+  mon.id = 0;
+  mon.name = "DP-1";
+  mon.activeWorkspaceId = 1;
+
+  std::vector<ldock::HyprClientInfo> cls = {
+      {"0x1", "kitty", "kitty", 10, 1, 0, 1, true, false},
+      {"0x2", "mpv", "mpv", 11, 2, 0, 2, true, false},
+      {"0x3", "mpv", "mpv", 12, 3, 0, 3, true, false},
+      {"0x4", "mpv", "mpv", 13, 4, 0, 2, false, false},
+      {"0x5", "mpv", "mpv", 14, 5, 0, 2, true, true},
+  };
+  hypr.setSnapshotState({mon}, cls);
+  CHECK(!hypr.monitorHasFullscreen("DP-1")); // Maximize (1)
+
+  mon.activeWorkspaceId = 2;
+  hypr.setSnapshotState({mon}, cls);
+  CHECK(hypr.monitorHasFullscreen("DP-1")); // True fullscreen (2)
+
+  mon.activeWorkspaceId = 3;
+  hypr.setSnapshotState({mon}, cls);
+  CHECK(hypr.monitorHasFullscreen("DP-1")); // Max + fullscreen (3)
+
+  mon.activeWorkspaceId = 4;
+  hypr.setSnapshotState({mon}, cls);
+  CHECK(!hypr.monitorHasFullscreen("DP-1")); // Unmapped
+
+  mon.activeWorkspaceId = 5;
+  hypr.setSnapshotState({mon}, cls);
+  CHECK(!hypr.monitorHasFullscreen("DP-1")); // Hidden
+
+  mon.activeWorkspaceId = 1;
+  hypr.setSnapshotState({mon}, cls);
+  CHECK(!hypr.monitorHasFullscreen("DP-1")); // Back to maximized
+}
+
 } // namespace
 
 int main() {
   testTaskbarAndUriHelpers();
+  testHyprlandFullscreenModes();
   testExplicitProgressAndUriSecurity();
   testSnapAnimationsAndIpcPath();
   testThemeAndSnapshots();

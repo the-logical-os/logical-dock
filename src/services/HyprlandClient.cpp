@@ -125,6 +125,25 @@ void HyprlandClient::dispatch(const std::string &args) const {
   sendCommand("dispatch " + args);
 }
 
+bool HyprlandClient::shouldRefreshForEvent(std::string_view ev) {
+  // Query j/clients + j/monitors on workspace, monitor, active window, window
+  // lifecycle, or fullscreen changes. Ignore noisy events like windowtitle,
+  // openlayer/closelayer.
+  return ev == "fullscreen" || ev == "activewindow" || ev == "activewindowv2" ||
+         ev == "workspace" || ev == "workspacev2" || ev == "activespecial" ||
+         ev == "activespecialv2" || ev == "focusedmon" ||
+         ev == "focusedmonv2" || ev == "openwindow" || ev == "closewindow" ||
+         ev == "movewindow" || ev == "movewindowv2" || ev == "moveworkspace" ||
+         ev == "moveworkspacev2" || ev == "monitoradded" ||
+         ev == "monitoraddedv2" || ev == "monitorremoved";
+}
+
+void HyprlandClient::setSnapshotState(std::vector<HyprMonitorInfo> monitors,
+                                      std::vector<HyprClientInfo> clients) {
+  monitors_ = std::move(monitors);
+  clients_ = std::move(clients);
+}
+
 void HyprlandClient::processEvents() {
   if (eventSockFd_ < 0)
     return;
@@ -149,13 +168,7 @@ void HyprlandClient::processEvents() {
     size_t sep = eventBuf_.find(">>", start);
     if (sep != std::string::npos && sep < nl) {
       std::string_view ev(eventBuf_.data() + start, sep - start);
-      // Only query j/clients + j/monitors on workspace, monitor, window
-      // lifecycle, or fullscreen changes. Ignore high-frequency events like
-      // windowtitle, activewindow, openlayer/closelayer.
-      if (ev == "fullscreen" || ev == "workspace" || ev == "workspacev2" ||
-          ev == "focusedmon" || ev == "focusedmonv2" || ev == "openwindow" ||
-          ev == "closewindow" || ev == "movewindow" || ev == "movewindowv2" ||
-          ev == "monitoradded" || ev == "monitorremoved") {
+      if (shouldRefreshForEvent(ev)) {
         needRefresh = true;
       }
     }
@@ -212,8 +225,15 @@ void HyprlandClient::refreshState() {
             c.workspaceId = item["workspace"].value("id", 0);
           }
           c.monitorId = item.value("monitor", -1);
-          int fsMode = item.value("fullscreen", 0);
-          c.fullscreen = (fsMode != 0);
+          if (item.contains("fullscreen")) {
+            const auto &fs = item["fullscreen"];
+            if (fs.is_number_integer())
+              c.fullscreen = fs.get<int>();
+            else if (fs.is_boolean())
+              c.fullscreen = fs.get<bool>() ? 2 : 0;
+          }
+          c.mapped = item.value("mapped", true);
+          c.hidden = item.value("hidden", false);
           clients_.push_back(std::move(c));
         }
       }
@@ -264,7 +284,8 @@ bool HyprlandClient::monitorHasFullscreen(
     activeWs = monitors_[0].activeWorkspaceId;
   }
   for (const auto &c : clients_) {
-    if (c.workspaceId == activeWs && c.fullscreen) {
+    if (c.workspaceId == activeWs && c.mapped && !c.hidden &&
+        isTrueFullscreenMode(c.fullscreen)) {
       return true;
     }
   }
